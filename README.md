@@ -1,23 +1,22 @@
 # CC-connector
 
-Let **Claude Code** running on a server work on other machines (your Windows or Ubuntu laptop,
-WSL, a robot computer on the laptop's LAN) **without installing Claude Code on them**, and
-without ever showing the agent an IP address, user name or password.
+Let **Claude Code** (or another MCP agent — running **locally on your PC** or on a **dedicated server**)
+work on SSH targets (WSL, a robot computer on your LAN, Linux servers) and on your laptop
+**without installing an agent on them**, and without ever showing the agent an IP address, user
+name or password.
 
 ```mermaid
 flowchart TB
-    subgraph server["🖥️ Server"]
-        direction LR
-        cc["Claude Code"] -- "MCP (stdio)" --> mcp["ccc-hub mcp"]
-        mcp -- "unix socket" --> hub["ccc-hub serve"]
-    end
-
-    subgraph laptop["💻 Laptop"]
+    subgraph pc["💻 Your PC (Windows / Linux / macOS)"]
+        localagent["Local Agent<br/>(Claude Code, Cursor, …)"]
+        shim["ccc local mcp"]
         ccc["ccc<br/>GUI · CLI · headless"]
         local["This computer<br/>PowerShell / bash"]
         mcpsrv["MCP servers<br/>e.g. Blender"]
-        ccc --> local
-        ccc --> mcpsrv
+        localagent -- "MCP (stdio)" --> shim
+        shim -- "local IPC (SSH targets)" --> ccc
+        ccc -. "remote hub only" .-> local
+        ccc -. "remote hub only" .-> mcpsrv
     end
 
     subgraph lan["🌐 SSH targets (nothing installed)"]
@@ -27,7 +26,13 @@ flowchart TB
         other["Any LAN host"]
     end
 
-    hub <==>|"WebSocket over TLS<br/>dialled OUT by the laptop"| ccc
+    subgraph server["🖥️ Optional: Dedicated Server"]
+        direction LR
+        cc["Claude Code"] -- "MCP (stdio)" --> mcp["ccc-hub mcp"]
+        mcp -- "unix socket" --> hub["ccc-hub serve"]
+    end
+
+    ccc -. "Optional WebSocket/TLS<br/>dialled OUT by your PC" .-> hub
     ccc -- SSH --> wsl
     ccc -- SSH --> robot
     ccc -- SSH --> other
@@ -37,8 +42,8 @@ flowchart TB
     classDef conn fill:#1a73e8,stroke:#0b4fa8,color:#ffffff
     classDef lap fill:#e6f4ea,stroke:#3c8c5a,color:#173a24
     classDef tgt fill:#fef7e0,stroke:#c99a16,color:#4a3a08
-    class cc claude
-    class mcp,hub srv
+    class cc,localagent claude
+    class mcp,hub,shim srv
     class ccc conn
     class local,mcpsrv lap
     class wsl,robot,other tgt
@@ -46,8 +51,8 @@ flowchart TB
 
 | Part | Runs on | What it does |
 |---|---|---|
-| `ccc-hub` | the Claude Code server | Accepts connectors, gives Claude 9 MCP tools, routes requests |
-| `ccc` | your laptop | Stores connections (passwords in the OS keyring), dials the hub, executes requests |
+| `ccc` | your PC (Windows / Linux / macOS) | Stores connections (passwords in the OS keyring), enforces permissions/approvals/filters, exposes targets to local agents (`ccc local mcp`) and/or dials a remote hub |
+| `ccc-hub` *(optional)* | a dedicated Claude Code server | Accepts remote connectors over WebSocket/TLS and gives server-side Claude Code the 9 MCP tools |
 
 The agent only sees each machine's **name, OS, status, access rules and your notes**. You decide,
 per machine and per tool, what it may do: allow, ask you first, or deny.
@@ -87,6 +92,26 @@ The screenshots use sample data. The window follows the system light or dark the
 ---
 
 ## Quick start
+
+You can use CC-connector **locally with no server** (agent on your own PC) or **with a remote hub**
+(agent on a dedicated Linux server), or **both at the same time**.
+
+### Option A: Local mode (no dedicated server)
+
+1. Run `ccc-windows-x86_64.exe` (or `./ccc-linux-x86_64` / macOS `ccc`) on your PC.
+2. **Hub & Local** tab → turn on **Local agent (this computer)**. The top-left badge turns green
+   **LOCAL** (no server or hub URL needed).
+3. **Connections** tab → **+ Add connection** → *SSH host* for each target (robot, WSL, LAN Linux
+   box) → **Save and test**.
+4. Register `ccc` as an MCP server with your local agent (click **Copy** on the **Hub & Local** tab):
+   ```bash
+   claude mcp add remote --scope user -- /path/to/ccc local mcp
+   ```
+   (Other MCP clients such as Cursor, Claude Desktop or Antigravity: command `/path/to/ccc`, args
+   `["local", "mcp"]`. Keep the `ccc` window or `ccc run` open while the agent works, or pass
+   `--standalone` for single-process headless use without a window.)
+
+### Option B: Remote server (`ccc-hub`)
 
 You need: a Linux server running Claude Code that your laptop can reach on one TCP port, and
 the release files `ccc-hub-linux-x86_64` (server) and `ccc-windows-x86_64.exe` or
@@ -310,17 +335,36 @@ JhengHei, Yu Gothic, Malgun Gothic on Windows; Hiragino / Apple SD Gothic on mac
 CJK, WenQuanYi or Droid Sans Fallback on Linux). If none is found, point `CCC_FONT` at a font
 file. The command line, the logs and messages that come from the system stay in English.
 
-#### Pair with the hub
+#### Local mode and remote hub
 
-**Hub** tab → *Quick setup* → paste the pairing code → **Pair**.
+On the **Hub & Local** tab, **Local agent (this computer)** and **Remote hub (server)** are
+independent switches:
+
+- **Local only:** turn on **Local agent** (leave **Remote hub** off or unpaired). `ccc` listens on a
+  private same-machine IPC channel (an owner-only Unix socket on Linux/macOS or a local-only named
+  pipe on Windows, authenticated by a per-run random token) and serves `ccc local mcp` directly.
+  Local agents only see **SSH targets** — `"This computer"` connections (and their client-side MCP
+  servers) are reserved for the remote hub so a local agent cannot bypass its own local permission
+  settings. All approvals, folder rules, security filters, sessions, analytics and **Pause agent
+  access** work in the GUI. Closing `ccc` stops agent access immediately.
+- **Headless standalone:** pass `--standalone` (`ccc local mcp --standalone`) to run directly
+  in-process without keeping the GUI or `ccc run` open (`Ask` tools are refused when no window is
+  open).
+- **Remote hub:** paste a pairing code (`ccc1:…`) under **Quick setup** → **Pair**, or toggle
+  **Remote hub** off temporarily without losing your saved pairing and token.
+- **Both:** run local agents on your PC and a remote server agent at the same time; their sessions
+  are tracked independently.
+
 The badge in the top-left corner shows the state:
 
 | Badge | Meaning |
 |---|---|
-| **CONNECTED** (green) + *encrypted* | linked to the hub over TLS |
-| **CONNECTED** + *unencrypted ws://* (amber) | linked, but without encryption |
-| **STARTING** (amber) | connecting |
-| **OFFLINE** (red) | not linked; hover the badge or open the Hub tab for the reason |
+| **LOCAL** (green) | local agent mode is ready (no remote hub needed) |
+| **CONNECTED** (green) + *encrypted* | linked to the remote hub over TLS (remote only) |
+| **CONNECTED** + *unencrypted ws://* (amber) | linked to the remote hub without encryption |
+| **REMOTE** + **LOCAL** (two pills) | both remote hub and local agent are enabled; each pill shows its own live state (green = ready/connected, amber = starting, red = offline/error; click **REMOTE** to reconnect) |
+| **STARTING** (amber) | starting / connecting |
+| **OFFLINE** (red) | not linked; hover the badge or open **Hub & Local** for the reason |
 | **PAUSED** (grey) | *Pause agent access* is on |
 
 *Manual settings* (connector name, URL, token) are there if you prefer not to use a pairing
@@ -771,6 +815,9 @@ process tree.
   to it (see [Sharing the hub between users](#sharing-the-hub-between-users)).
 - **SSH host keys** are trusted on first use and pinned; a changed key is refused until you
   *Forget* it.
+- **Local agents only see SSH targets.** When serving a local agent on the same PC (`ccc local mcp`),
+  *"This computer"* connections (and their client-side MCP servers) are hidden and refused so the
+  local agent cannot use `ccc` to bypass its own local permission settings.
 - **Permissions are enforced on the laptop.** Each request carries the tool it belongs to, and
   the connector checks it against that machine's settings (a request can't borrow another tool's
   name). The hub and the agent can't change permissions.
@@ -813,7 +860,10 @@ process tree.
 |---|---|
 | `ccc` | open the GUI |
 | `ccc run` | run without GUI |
-| `ccc hub [--pair CODE] [--url URL] [--token] [--name NAME] [--proxy URL\|system\|off] [--proxy-user NAME] [--adapter NAME\|auto]` | pair / show hub settings |
+| `ccc hub [--pair CODE] [--url URL] [--token] [--name NAME] [--proxy URL\|system\|off] [--proxy-user NAME] [--adapter NAME\|auto] [--on\|--off]` | pair / show / toggle remote hub settings |
+| `ccc local [status]` · `ccc local on` · `ccc local off` | show or toggle local agent mode (no server needed) |
+| `ccc local mcp [--standalone]` | MCP stdio server for a local agent on this PC |
+| `ccc local call [--standalone] TOOL [JSON]` | call a tool directly against the local connector |
 | `ccc adapters` | list network adapters (names for `--adapter`) |
 | `ccc add NAME (--local \| --host H --user U) [options]` | add a connection |
 | `ccc edit NAME [--rename NEW] [options]` | change a connection |
@@ -855,6 +905,7 @@ Network adapter: `--adapter NAME` (from `ccc adapters`) or `--adapter auto`.
 | Hub socket for the MCP shim | `~/.config/ccc-hub/hub.sock`; `/run/ccc-hub/hub.sock` with multi-user on |
 | Saved long outputs | `/tmp/ccc-out/` on the server |
 | Connector settings (no secrets) | Windows `%APPDATA%\ccc\config.toml`, Linux `~/.config/ccc/config.toml` |
+| Local IPC socket / token | Unix `<CCC_DIR>/local.sock` + `local.token` (`0600`); Windows named pipe `\\.\pipe\ccc-local-<hash>` + `<CCC_DIR>\local.token` |
 | Connector secrets | OS keyring, service `cc-connector` (entries `hub-token`, `proxy-password`, `conn/<name>/password`, `conn/<name>/passphrase`, `conn/<name>/mcp/<server>`) |
 | Connector statistics | `stats.json` next to the connector config |
 | Background jobs | `~/.ccc/jobs/` on each target machine |
@@ -928,6 +979,7 @@ cargo test
 | Path | Contents |
 |---|---|
 | `crates/proto` | wire protocol shared by hub and connector |
-| `crates/hub` | `ccc-hub`: WebSocket hub, MCP server, output formatting, TLS and pairing |
-| `crates/connector` | `ccc`: GUI, CLI, local and SSH executors, jobs, keyring, redaction |
+| `crates/mcp` | shared MCP stdio server and output formatting (`ccc-hub mcp` and `ccc local mcp`) |
+| `crates/hub` | `ccc-hub`: WebSocket hub, TLS, pairing and multi-user routing |
+| `crates/connector` | `ccc`: GUI, CLI, local IPC, local and SSH executors, jobs, keyring, redaction |
 | `scripts/` | release build and icon generation |

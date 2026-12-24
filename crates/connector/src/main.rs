@@ -6,6 +6,7 @@ mod filters;
 mod gui;
 #[cfg(feature = "gui")]
 mod i18n;
+mod local_ipc;
 mod mcp;
 mod ops;
 mod paths;
@@ -21,8 +22,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use store::{Access, Auth, Connection, FilterAction, FolderAccess, Kind, Perm};
 
-/// CC-connector: lets Claude Code on your server work on this machine and on
-/// SSH hosts reachable from it. Run without arguments to open the GUI.
+/// CC-connector: lets Claude Code (locally on this PC or on a server) work on
+/// SSH hosts and this machine without exposing credentials. Run without arguments
+/// to open the GUI.
 #[derive(Parser)]
 #[command(name = "ccc", version)]
 struct Cli {
@@ -63,6 +65,17 @@ enum Cmd {
         /// Network adapter for the hub link (see `ccc adapters`), or `auto`.
         #[arg(long, value_name = "NAME")]
         adapter: Option<String>,
+        /// Enable connecting to the configured remote hub.
+        #[arg(long, conflicts_with = "off")]
+        on: bool,
+        /// Disable connecting to the remote hub (keeps saved pairing/token).
+        #[arg(long)]
+        off: bool,
+    },
+    /// Local agent access (standalone, no dedicated server needed).
+    Local {
+        #[command(subcommand)]
+        cmd: Option<LocalCmd>,
     },
     /// Add a connection.
     Add {
@@ -111,6 +124,31 @@ enum Cmd {
     /// Open the GUI with generated statistics on the Activity tab (design preview).
     #[command(hide = true)]
     Preview,
+}
+
+#[derive(Subcommand)]
+enum LocalCmd {
+    /// Show local agent status and MCP registration command.
+    Status,
+    /// Enable local agent access in config.toml.
+    On,
+    /// Disable local agent access in config.toml.
+    Off,
+    /// MCP stdio server for local agents (`claude mcp add remote --scope user -- ccc local mcp`).
+    Mcp {
+        /// Run directly in-process without needing the GUI or `ccc run` (headless; Ask tools are refused).
+        #[arg(long)]
+        standalone: bool,
+    },
+    /// Call a tool directly against the local connector, e.g. `ccc local call machines`.
+    Call {
+        tool: String,
+        #[arg(default_value = "{}")]
+        args: String,
+        /// Run directly in-process without needing the GUI or `ccc run`.
+        #[arg(long)]
+        standalone: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -437,16 +475,19 @@ fn main() -> Result<()> {
                 eprintln!("config: {}", store::config_path().display());
                 r.start();
                 tokio::signal::ctrl_c().await?;
-                r.save_stats();
+                r.shutdown().await;
                 Ok(())
             })
         }
-        Cmd::Hub { pair, url, token, token_stdin, name, proxy, proxy_user, adapter } => {
+        Cmd::Local { cmd } => local_cmd(cmd.unwrap_or(LocalCmd::Status)),
+        Cmd::Hub { pair, url, token, token_stdin, name, proxy, proxy_user, adapter, on, off } => {
+            let paired = pair.is_some();
             if let Some(code) = pair {
                 let p = store::apply_pairing(&code)?;
                 println!("paired with {}{}", p.url, if p.cert.is_some() { " (pinned self-signed certificate)" } else { "" });
             }
             let mut c = store::load()?;
+            let set_url = url.is_some();
             if let Some(u) = url {
                 if !(u.starts_with("ws://") || u.starts_with("wss://")) {
                     bail!("hub URL must start with wss:// (or ws:// for testing)");
@@ -455,6 +496,12 @@ fn main() -> Result<()> {
                     c.hub_cert.clear();
                 }
                 c.hub_url = u;
+            }
+            if on || ((paired || set_url) && !off) {
+                c.hub_enabled = true;
+            }
+            if off {
+                c.hub_enabled = false;
             }
             if let Some(n) = name {
                 store::validate_name(&n)?;
@@ -501,22 +548,24 @@ fn main() -> Result<()> {
                 }
             }
             store::save(&c)?;
-            println!("name:  {}", c.name);
-            println!("url:   {}", if c.hub_url.is_empty() { "(not set)" } else { &c.hub_url });
-            println!("token: {}", if store::get_secret(store::HUB_TOKEN)?.is_some() { "saved" } else { "(not set)" });
+            println!("name:        {}", c.name);
+            println!("remote hub:  {}", if c.hub_enabled { "on" } else { "off" });
+            println!("local agent: {}", if c.local_agent { "on" } else { "off" });
+            println!("url:         {}", if c.hub_url.is_empty() { "(not set)" } else { &c.hub_url });
+            println!("token:       {}", if store::get_secret(store::HUB_TOKEN)?.is_some() { "saved" } else { "(not set)" });
             if !c.hub_cert.is_empty() {
-                println!("cert:  {} (pinned)", c.hub_cert);
+                println!("cert:        {} (pinned)", c.hub_cert);
             }
             match c.proxy.mode {
-                store::ProxyMode::Off => println!("proxy: off"),
-                store::ProxyMode::System => println!("proxy: system ({})", proxy::describe_system()),
-                store::ProxyMode::Manual => println!("proxy: {}", c.proxy.url),
+                store::ProxyMode::Off => println!("proxy:       off"),
+                store::ProxyMode::System => println!("proxy:       system ({})", proxy::describe_system()),
+                store::ProxyMode::Manual => println!("proxy:       {}", c.proxy.url),
             }
             if !c.proxy.user.is_empty() {
-                println!("proxy user: {}", c.proxy.user);
+                println!("proxy user:  {}", c.proxy.user);
             }
-            println!("adapter: {}", if c.hub_iface.is_empty() { "automatic" } else { &c.hub_iface });
-            println!("config: {}", store::config_path().display());
+            println!("adapter:     {}", if c.hub_iface.is_empty() { "automatic" } else { &c.hub_iface });
+            println!("config:      {}", store::config_path().display());
             Ok(())
         }
         Cmd::Add { name, o } => {
@@ -574,7 +623,13 @@ fn main() -> Result<()> {
         }
         Cmd::List => {
             let c = store::load()?;
-            println!("connector '{}' -> {}{}", c.name, if c.hub_url.is_empty() { "(no hub URL)" } else { &c.hub_url }, if c.paused { "  [PAUSED]" } else { "" });
+            let target = match (c.hub_enabled && !c.hub_url.is_empty(), c.local_agent) {
+                (true, true) => format!("{} + local", c.hub_url),
+                (true, false) => c.hub_url.clone(),
+                (false, true) => "local".into(),
+                (false, false) => "(not configured)".into(),
+            };
+            println!("connector '{}' -> {target}{}", c.name, if c.paused { "  [PAUSED]" } else { "" });
             for x in &c.connections {
                 let pw = store::get_secret(&store::pw_key(&x.name)).ok().flatten().is_some();
                 let what = match x.kind {
@@ -699,6 +754,105 @@ fn main() -> Result<()> {
                 exe.display()
             );
             Ok(())
+        }
+    }
+}
+
+fn local_cmd(cmd: LocalCmd) -> Result<()> {
+    match cmd {
+        LocalCmd::Status => {
+            let c = store::load()?;
+            let rt = tokio::runtime::Runtime::new()?;
+            let live = rt.block_on(local_ipc::is_live());
+            let ssh: Vec<&str> = c.connections.iter().filter(|x| x.enabled && x.kind == Kind::Ssh).map(|x| x.name.as_str()).collect();
+            println!("local agent: {} ({})", if c.local_agent { "on" } else { "off" }, if live { "running" } else { "not running" });
+            println!("ssh targets: {}", if ssh.is_empty() { "(none enabled)".into() } else { ssh.join(", ") });
+            println!("endpoint:    {}", local_ipc::endpoint_display());
+            println!("claude code: {}", local_ipc::claude_add_cmd());
+            println!("standalone:  {} local mcp --standalone", local_ipc::exe_for_cmd());
+            Ok(())
+        }
+        LocalCmd::On => {
+            let mut c = store::load()?;
+            c.local_agent = true;
+            store::save(&c)?;
+            println!("local agent access enabled (exposes enabled SSH targets only)");
+            println!("register with Claude Code:\n  {}", local_ipc::claude_add_cmd());
+            Ok(())
+        }
+        LocalCmd::Off => {
+            let mut c = store::load()?;
+            c.local_agent = false;
+            store::save(&c)?;
+            println!("local agent access disabled");
+            Ok(())
+        }
+        LocalCmd::Mcp { standalone } => {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                if standalone {
+                    let runtime = runtime::Runtime::new(false);
+                    runtime.start_standalone();
+                    let backend: std::sync::Arc<dyn ccc_mcp::Backend> = std::sync::Arc::new(local_ipc::StandaloneBackend::new(runtime.clone()));
+                    let res = ccc_mcp::run(backend, ccc_mcp::Options::local()).await;
+                    runtime.shutdown().await;
+                    res
+                } else {
+                    let backend: std::sync::Arc<dyn ccc_mcp::Backend> = std::sync::Arc::new(local_ipc::LocalIpcBackend::default());
+                    ccc_mcp::run(backend, ccc_mcp::Options::local()).await
+                }
+            })
+        }
+        LocalCmd::Call { tool, args, standalone } => {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+            let a: serde_json::Value = serde_json::from_str(&args)?;
+            let session = ccc_mcp::new_session("ccc local call");
+            let rt = tokio::runtime::Runtime::new()?;
+            rt.block_on(async move {
+                let (reply, runtime) = if standalone {
+                    let runtime = runtime::Runtime::new(false);
+                    runtime.start_standalone();
+                    let backend = local_ipc::StandaloneBackend::new(runtime.clone());
+                    let r = ccc_mcp::call(&backend, &session, &tool, &a, ccc_mcp::Options::local()).await;
+                    (r, Some(runtime))
+                } else {
+                    let r = ccc_mcp::call(&local_ipc::LocalIpcBackend::default(), &session, &tool, &a, ccc_mcp::Options::local()).await;
+                    (r, None)
+                };
+                if let Some(r) = runtime {
+                    r.shutdown().await;
+                }
+                match reply {
+                    Ok(ccc_mcp::Reply::Text(t)) => {
+                        println!("{t}");
+                        Ok(())
+                    }
+                    Ok(ccc_mcp::Reply::Image { mime, data, note }) => {
+                        let ext = mime.rsplit('/').next().unwrap_or("bin");
+                        let p = std::env::temp_dir().join(format!("ccc-call-image.{ext}"));
+                        std::fs::write(&p, &data)?;
+                        println!("{note}\n[image {mime}, {} bytes, saved to {}]", data.len(), p.display());
+                        Ok(())
+                    }
+                    Ok(ccc_mcp::Reply::Content { items, is_error }) => {
+                        for it in &items {
+                            match it.get("text").and_then(serde_json::Value::as_str) {
+                                Some(t) => println!("{t}"),
+                                None => println!("[{} {}]", it["type"].as_str().unwrap_or("?"), it["mimeType"].as_str().unwrap_or("")),
+                            }
+                        }
+                        if is_error {
+                            std::process::exit(1)
+                        }
+                        Ok(())
+                    }
+                    Err(e) => {
+                        println!("error: {e:#}");
+                        std::process::exit(1)
+                    }
+                }
+            })
         }
     }
 }

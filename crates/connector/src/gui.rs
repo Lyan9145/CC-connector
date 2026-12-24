@@ -6,6 +6,7 @@
 use crate::analytics;
 use crate::filters;
 use crate::i18n::{self, tf, tr};
+use crate::local_ipc;
 use crate::paths;
 use crate::runtime::{self, Answer, Approval, Decision, Running, Runtime, SessionView};
 use crate::store::{self, Access, Auth, Connection, FilterAction, FolderAccess, FolderRule, Kind, McpTransport, Perm, ProxyCfg, ProxyMode};
@@ -43,6 +44,8 @@ struct Form {
     mcp: Vec<McpRow>,
     /// the MCP servers' variables / headers were read from the keyring
     mcp_loaded: bool,
+    /// private key files detected in `~/.ssh` (and `~/.ssh/config`)
+    ssh_keys: Vec<String>,
 }
 
 /// Form state of one MCP server besides its settings.
@@ -223,6 +226,8 @@ struct App {
     events: Arc<Mutex<Vec<Event>>>,
     /// highest approval id we already asked the OS to flash the window for
     seen_approval: u64,
+    /// highest auth failure id we already flashed the window for
+    seen_auth_failure: u64,
     /// connections being re-probed after a click on their dot
     retrying: HashSet<String>,
     page: analytics::PageState,
@@ -309,7 +314,7 @@ impl App {
         let has_proxy_pw = !cfg.proxy.user.is_empty() && store::get_secret(store::PROXY_PW).ok().flatten().is_some();
         let tab = if preview {
             Tab::Activity
-        } else if cfg.hub_url.is_empty() {
+        } else if !cfg.local_agent && (!cfg.hub_enabled || cfg.hub_url.is_empty()) {
             Tab::Hub
         } else {
             Tab::Connections
@@ -325,6 +330,7 @@ impl App {
             busy: false,
             events: Default::default(),
             seen_approval: 0,
+            seen_auth_failure: 0,
             retrying: HashSet::new(),
             page: Default::default(),
             demo: preview.then(crate::stats::demo),
@@ -1545,7 +1551,16 @@ impl App {
         let orig = name.unwrap_or("").to_string();
         let mcp = conn.mcp.iter().map(|m| McpRow { orig: m.name.clone(), ..Default::default() }).collect();
         let servers: Vec<String> = conn.mcp.iter().map(|m| m.name.clone()).collect();
-        self.form = Some(Form { base: conn.clone(), conn, orig: orig.clone(), mcp, mcp_loaded: orig.is_empty(), ..Default::default() });
+        let ssh_keys = crate::exec::ssh::discover_keys();
+        self.form = Some(Form {
+            base: conn.clone(),
+            conn,
+            orig: orig.clone(),
+            mcp,
+            mcp_loaded: orig.is_empty(),
+            ssh_keys,
+            ..Default::default()
+        });
         self.test = None;
         self.mcp_tests.clear();
         self.msg = (String::new(), false);
@@ -1709,6 +1724,10 @@ impl App {
                     }
                 }
                 store::save(&cfg)?;
+                if !f.orig.is_empty() && f.orig != c.name {
+                    rt.reset_auth_failure(&f.orig);
+                }
+                rt.reset_auth_failure(&c.name);
                 let _ = rt.reload();
                 Ok(c)
             })();
@@ -1765,12 +1784,10 @@ impl App {
         let rt = self.rt.clone();
         let ctx = ctx.clone();
         self.tokio.spawn(async move {
-            let r = match runtime::test_connection(&name).await {
+            let r = match rt.test_connection(&name).await {
                 Ok(s) => s,
                 Err(e) => format!("FAILED: {e:#}"),
             };
-            // pick up a newly trusted host key and re-probe
-            let _ = tokio::task::spawn_blocking(move || rt.reload()).await;
             Self::push(&ev, Event::Test(r));
             ctx.request_repaint();
         });
@@ -1805,6 +1822,36 @@ impl App {
             let _ = rt.reload();
             match r {
                 Ok(()) => Event::Msg(if on { tf!("'{name}' is now visible to the agent", name = name) } else { tf!("'{name}' is now hidden from the agent", name = name) }, false),
+                Err(e) => Event::Msg(format!("{e:#}"), true),
+            }
+        });
+    }
+
+    /// Flip local agent mode (saves immediately and starts/stops local IPC).
+    fn set_local_agent(&mut self, ctx: &egui::Context, on: bool) {
+        self.bg(ctx, move |rt| {
+            let r = store::load().and_then(|mut c| {
+                c.local_agent = on;
+                store::save(&c)
+            });
+            let _ = rt.reload();
+            match r {
+                Ok(()) => Event::Msg(if on { tr("local agent enabled").into() } else { tr("local agent disabled").into() }, false),
+                Err(e) => Event::Msg(format!("{e:#}"), true),
+            }
+        });
+    }
+
+    /// Flip remote hub link (keeps saved pairing/token intact).
+    fn set_hub_enabled(&mut self, ctx: &egui::Context, on: bool) {
+        self.bg(ctx, move |rt| {
+            let r = store::load().and_then(|mut c| {
+                c.hub_enabled = on;
+                store::save(&c)
+            });
+            let _ = rt.reload();
+            match r {
+                Ok(()) => Event::Msg(if on { tr("remote hub enabled").into() } else { tr("remote hub disabled").into() }, false),
                 Err(e) => Event::Msg(format!("{e:#}"), true),
             }
         });
@@ -2027,20 +2074,26 @@ impl App {
         }
     }
 
-    /// "Getting started" until the hub is paired, a machine is added and
-    /// the agent has used one. Returns where the owner wants to go.
+    /// "Getting started" until local mode or a hub is ready, a machine is
+    /// added, and the agent has used one. Returns where the owner wants to go.
     fn guide(&mut self, ui: &mut egui::Ui) -> Option<Nav> {
-        let (paired, has_conn) = {
+        let (local_on, hub_enabled, paired, has_conn) = {
             let cfg = self.rt.cfg.read().unwrap();
-            (!cfg.hub_url.is_empty() && self.hub.has_token, !cfg.connections.is_empty())
+            (cfg.local_agent, cfg.hub_enabled, !cfg.hub_url.is_empty() && self.hub.has_token, !cfg.connections.is_empty())
         };
         let hs = self.rt.hub_status.lock().unwrap().clone();
-        let online = hs.starts_with("connected");
+        let ls = self.rt.local_status.lock().unwrap().clone();
+        let hub_online = hub_enabled && paired && hs.starts_with("connected");
+        let local_ready = local_on && ls == "ready";
+        let connected = local_ready || hub_online;
         let used = !self.rt.stats.lock().unwrap().last_active.is_empty();
-        if self.guide_hidden || (paired && online && has_conn && used) {
+        if self.guide_hidden || (connected && has_conn && used) {
             return None;
         }
         let mut go = None;
+        let mut enable_local = false;
+        let mut copied = false;
+        let local_cmd = local_ipc::claude_add_cmd();
         egui::Frame::group(ui.style()).stroke(Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.7))).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -2053,7 +2106,7 @@ impl App {
                 });
             });
             ui.add_space(4.0);
-            let steps_done = [paired && online, has_conn, used];
+            let steps_done = [connected, has_conn, used];
             let current = steps_done.iter().position(|d| !d).unwrap_or(3);
             let step = |ui: &mut egui::Ui, i: usize, title: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
                 ui.horizontal_top(|ui| {
@@ -2066,20 +2119,28 @@ impl App {
                 });
                 ui.add_space(4.0);
             };
-            step(ui, 0, tr("Pair with the hub"), &mut |ui| {
+            step(ui, 0, tr("Connect your agent"), &mut |ui| {
                 ui.horizontal_wrapped(|ui| {
                     sentence(
                         ui,
-                        tr("On the Claude Code server run {cmd} and paste the code under Quick setup on the Hub page."),
+                        tr("Turn on Local agent for an agent on this computer (no server needed), or run {cmd} on a server and paste the code under Quick setup."),
                         &[("cmd", RichText::new("ccc-hub token new <name>").code())],
                     );
                 });
-                if paired && !online {
+                if hub_enabled && paired && !hub_online {
                     ui.label(RichText::new(tf!("Paired but not connected: {status}", status = i18n::status(&hs))).color(AMBER));
                 }
-                if !paired && self.tab != Tab::Hub && ui.button(tr("Open the Hub page")).clicked() {
-                    go = Some(Nav::Tab(Tab::Hub));
+                if local_on && ls.starts_with("error") {
+                    ui.label(RichText::new(i18n::status(&ls)).color(RED));
                 }
+                ui.horizontal(|ui| {
+                    if !local_on && ui.button(tr("Enable local agent")).clicked() {
+                        enable_local = true;
+                    }
+                    if !connected && self.tab != Tab::Hub && ui.button(tr("Open Hub & Local")).clicked() {
+                        go = Some(Nav::Tab(Tab::Hub));
+                    }
+                });
             });
             step(ui, 1, tr("Add your machines"), &mut |ui| {
                 ui.label(
@@ -2091,16 +2152,38 @@ impl App {
                 }
             });
             step(ui, 2, tr("Use it from Claude Code"), &mut |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    sentence(
-                        ui,
-                        tr("On the server run {cmd} once, then ask Claude to list your machines."),
-                        &[("cmd", RichText::new("claude mcp add remote -- ccc-hub mcp").code())],
-                    );
-                });
+                if local_on {
+                    ui.horizontal_wrapped(|ui| {
+                        sentence(
+                            ui,
+                            tr("On this computer run {cmd} once, then ask Claude to list your machines."),
+                            &[("cmd", RichText::new(&local_cmd).code())],
+                        );
+                        if ui.small_button(tr("Copy")).clicked() {
+                            ui.ctx().copy_text(local_cmd.clone());
+                            copied = true;
+                        }
+                    });
+                }
+                if !local_on || paired {
+                    ui.horizontal_wrapped(|ui| {
+                        sentence(
+                            ui,
+                            tr("On the server run {cmd} once, then ask Claude to list your machines."),
+                            &[("cmd", RichText::new("claude mcp add remote -- ccc-hub mcp").code())],
+                        );
+                    });
+                }
             });
         });
         ui.add_space(8.0);
+        if enable_local {
+            let ctx = ui.ctx().clone();
+            self.set_local_agent(&ctx, true);
+        }
+        if copied {
+            self.msg = (tr("command copied").into(), false);
+        }
         go
     }
 
@@ -2194,36 +2277,107 @@ impl App {
 
     fn top(&mut self, ui: &mut egui::Ui) {
         let hs = self.rt.hub_status.lock().unwrap().clone();
-        let paused_now = self.rt.cfg.read().unwrap().paused;
+        let ls = self.rt.local_status.lock().unwrap().clone();
+        let (paused_now, local_on, hub_enabled, hub_url_set, name) = {
+            let c = self.rt.cfg.read().unwrap();
+            (c.paused, c.local_agent, c.hub_enabled, !c.hub_url.is_empty(), c.name.clone())
+        };
+        let hub_active = hub_enabled && hub_url_set;
+        let hub_ok = hub_active && hs.starts_with("connected");
+        let hub_starting = hub_active && (hs.starts_with("starting") || hs.starts_with("connecting"));
+        let local_ok = local_on && ls == "ready";
+        let local_err = local_on && ls.starts_with("error");
+
         ui.horizontal(|ui| {
-            let (label, col) = if paused_now {
-                (tr("PAUSED"), GREY)
-            } else if hs.starts_with("connected") {
-                (tr("CONNECTED"), GREEN)
-            } else if hs.starts_with("starting") {
-                (tr("STARTING"), AMBER)
-            } else {
-                (tr("OFFLINE"), RED)
-            };
-            let offline = col == RED;
-            let b = badge(ui, label, col, offline);
-            let hub_tip = tf!("hub: {status}", status = i18n::status(&hs));
-            if offline {
-                if b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{hub_tip}\n{}", tr("Click to reconnect now"))).clicked() {
-                    self.rt.reconnect_hub();
+            if !paused_now && local_on && hub_active {
+                let (r_col, retry_hub) = if hub_ok {
+                    (GREEN, false)
+                } else if hub_starting {
+                    (AMBER, false)
+                } else {
+                    (RED, true)
+                };
+                let rb = badge(ui, tr("REMOTE"), r_col, retry_hub);
+                let r_tip = tf!("hub: {status}", status = i18n::status(&hs));
+                if retry_hub {
+                    if rb
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{r_tip}\n{}", tr("Click to reconnect now")))
+                        .clicked()
+                    {
+                        self.rt.reconnect_hub();
+                    }
+                } else {
+                    rb.on_hover_text(r_tip);
                 }
+                let l_col = if local_ok { GREEN } else if local_err { RED } else { AMBER };
+                let lb = badge(ui, tr("LOCAL"), l_col, false);
+                lb.on_hover_text(tf!("local: {status}", status = i18n::status(&ls)));
             } else {
-                b.on_hover_text(hub_tip);
+                let (label, col, retry_hub) = if paused_now {
+                    (tr("PAUSED"), GREY, false)
+                } else if local_on && !hub_active {
+                    if local_ok {
+                        (tr("LOCAL"), GREEN, false)
+                    } else if local_err {
+                        (tr("OFFLINE"), RED, false)
+                    } else {
+                        (tr("STARTING"), AMBER, false)
+                    }
+                } else if !local_on && hub_active {
+                    if hub_ok {
+                        (tr("CONNECTED"), GREEN, false)
+                    } else if hub_starting {
+                        (tr("STARTING"), AMBER, false)
+                    } else {
+                        (tr("OFFLINE"), RED, true)
+                    }
+                } else if hub_enabled && hs.starts_with("starting") {
+                    (tr("STARTING"), AMBER, false)
+                } else {
+                    (tr("OFFLINE"), RED, hub_enabled)
+                };
+
+                let b = badge(ui, label, col, retry_hub);
+                let tip = match (local_on, hub_active || (hub_enabled && !local_on)) {
+                    (true, true) => format!("{}\n{}", tf!("hub: {status}", status = i18n::status(&hs)), tf!("local: {status}", status = i18n::status(&ls))),
+                    (true, false) => tf!("local: {status}", status = i18n::status(&ls)),
+                    (false, _) => tf!("hub: {status}", status = i18n::status(&hs)),
+                };
+                if retry_hub {
+                    if b.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{tip}\n{}", tr("Click to reconnect now"))).clicked() {
+                        self.rt.reconnect_hub();
+                    }
+                } else {
+                    b.on_hover_text(tip);
+                }
             }
-            let name = self.rt.cfg.read().unwrap().name.clone();
             ui.label(RichText::new(name).strong().size(15.0));
-            let detail = hs.strip_prefix("disconnected: ").map(str::to_string).unwrap_or_else(|| i18n::status(&hs));
-            if hs.contains("TLS") {
-                ui.label(RichText::new(tr("encrypted")).color(GREEN)).on_hover_text(hs.clone());
-            } else if hs.contains("unencrypted") {
-                ui.label(RichText::new(tr("unencrypted ws://")).color(AMBER)).on_hover_text(tr("Use a wss:// URL to encrypt traffic"));
-            } else if !hs.starts_with("connected") {
+            if local_on && !hub_active {
+                if local_ok {
+                    ui.label(RichText::new(tr("ready for local agents")).color(GREEN));
+                } else {
+                    ui.label(RichText::new(i18n::status(&ls)).color(if local_err { RED } else { AMBER }));
+                }
+            } else if hub_ok {
+                if hs.contains("TLS") {
+                    ui.label(RichText::new(tr("encrypted")).color(GREEN)).on_hover_text(hs.clone());
+                } else if hs.contains("unencrypted") {
+                    ui.label(RichText::new(tr("unencrypted ws://")).color(AMBER)).on_hover_text(tr("Use a wss:// URL to encrypt traffic"));
+                }
+                if local_err {
+                    ui.label(RichText::new(i18n::status(&ls)).color(RED));
+                }
+            } else if !paused_now {
+                let detail = if !local_on && !hub_enabled {
+                    tr("local agent and remote hub are off").to_string()
+                } else {
+                    hs.strip_prefix("disconnected: ").map(str::to_string).unwrap_or_else(|| i18n::status(&hs))
+                };
                 ui.label(RichText::new(detail).weak());
+                if local_err {
+                    ui.label(RichText::new(i18n::status(&ls)).color(RED));
+                }
             }
             let busy = self.rt.busy();
             let waiting = self.rt.approvals.lock().unwrap().len();
@@ -2264,7 +2418,7 @@ impl App {
             let unseen = self.rt.alerts_unseen.load(std::sync::atomic::Ordering::Relaxed);
             // sessions currently holding access, plus timed grants
             let granted = self.rt.sessions().iter().filter(|s| !s.tools.is_empty() || !s.folders.is_empty()).count() + self.rt.active_grants().len();
-            for (t, name) in [(Tab::Connections, tr("Connections")), (Tab::Hub, tr("Hub")), (Tab::Activity, tr("Activity")), (Tab::Sessions, tr("Sessions")), (Tab::Security, tr("Security"))] {
+            for (t, name) in [(Tab::Connections, tr("Connections")), (Tab::Hub, tr("Hub & Local")), (Tab::Activity, tr("Activity")), (Tab::Sessions, tr("Sessions")), (Tab::Security, tr("Security"))] {
                 let label = if t == Tab::Security && unseen > 0 {
                     RichText::new(format!("{name}  ({})", tf!("{n} new", n = unseen))).size(14.5).color(RED)
                 } else if t == Tab::Sessions && granted > 0 {
@@ -2334,12 +2488,15 @@ impl App {
                         } else {
                             st.get(&c.name).map(|m| m.status.clone()).unwrap_or_else(|| "connecting".into())
                         };
+                        let auth_failed = c.enabled && c.kind == Kind::Ssh && st.get(&c.name).is_some_and(|m| m.auth_failed);
                         let failed = c.enabled && c.kind == Kind::Ssh && status_color(&s) == RED;
                         let spinning = self.retrying.contains(&c.name);
                         let now: Vec<&Running> = running.iter().filter(|r| r.machine == c.name && r.active > 0).collect();
                         let d = status_dot(ui, status_color(&s), failed, spinning, !now.is_empty());
                         let shown = i18n::status(&s);
-                        let d = if failed {
+                        let d = if auth_failed {
+                            d.on_hover_text(format!("{shown}\n{}", tr("Automatic retry is paused (authentication failed). Click to retry once.")))
+                        } else if failed {
                             d.on_hover_text(format!("{shown}\n{}", tr("Click to retry")))
                         } else if !now.is_empty() {
                             let lines: Vec<String> =
@@ -2354,7 +2511,11 @@ impl App {
                         let sel = self.form.as_ref().is_some_and(|f| f.orig == c.name);
                         let text = if c.kind == Kind::Local { format!("{}  ({})", c.name, tr("this computer")) } else { c.name.clone() };
                         let text = RichText::new(text).size(14.0);
-                        let tip = format!("{shown}\n{}", tf!("access: {perms}", perms = c.perms.summary()));
+                        let mut tip = format!("{shown}\n{}", tf!("access: {perms}", perms = c.perms.summary()));
+                        if c.kind == Kind::Local && cfg.local_agent {
+                            tip.push('\n');
+                            tip.push_str(tr("Remote hub only (hidden from local agents)"));
+                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let tg = toggle(ui, c.enabled).on_hover_text(if c.enabled {
                                 tr("Visible to the agent (click to hide)")
@@ -2412,6 +2573,28 @@ impl App {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let f = self.form.as_mut().unwrap();
                 ui.heading(if f.orig.is_empty() { tr("New connection").to_string() } else { tf!("Edit '{name}'", name = f.orig) });
+                if !f.orig.is_empty() && rt.is_auth_failed(&f.orig) {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(RED.gamma_multiply(0.14))
+                        .stroke(Stroke::new(1.2_f32, RED))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(tr("Authentication failed — automatic retry is paused to avoid fail2ban.")).strong().color(RED));
+                                    ui.label(RichText::new(tr("Update your credentials and save, or click Retry once to try again.")).weak().size(12.0));
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.button(tr("Retry once")).clicked() {
+                                        action = Some("retry");
+                                    }
+                                });
+                            });
+                        });
+                }
                 ui.add_space(6.0);
                 egui::Grid::new("form").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
                     field_label(ui, tr("Name"), true);
@@ -2422,6 +2605,10 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut f.conn.kind, Kind::Ssh, tr("SSH host"));
                         ui.radio_value(&mut f.conn.kind, Kind::Local, tr("This computer"));
+                        if f.conn.kind == Kind::Local {
+                            ui.label(RichText::new(tr("remote hub only")).weak().size(12.0))
+                                .on_hover_text(tr("\"This computer\" connections are only shared with a remote hub, not with local agents on this PC"));
+                        }
                     });
                     ui.end_row();
                     if f.conn.kind == Kind::Ssh {
@@ -2441,13 +2628,61 @@ impl App {
                         ui.label(tr("Login"));
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut f.conn.auth, Auth::Password, tr("Password"));
-                            ui.radio_value(&mut f.conn.auth, Auth::Key, tr("Private key"));
+                            if ui.radio_value(&mut f.conn.auth, Auth::Key, tr("Private key")).clicked() {
+                                f.ssh_keys = crate::exec::ssh::discover_keys();
+                                if f.conn.key_path.trim().is_empty() {
+                                    if let Some(first) = f.ssh_keys.first() {
+                                        f.conn.key_path = first.clone();
+                                    }
+                                }
+                            }
                         });
                         ui.end_row();
                         if f.conn.auth == Auth::Key {
                             field_label(ui, tr("Key file"), true);
-                            checked(ui, e("key"), sc("key"), |ui| ui.text_edit_singleline(&mut f.conn.key_path))
+                            ui.vertical(|ui| {
+                                if f.ssh_keys.len() > 1 {
+                                    let cur = f.conn.key_path.trim();
+                                    let selected = if f.ssh_keys.iter().any(|k| k == cur) {
+                                        RichText::new(cur).monospace()
+                                    } else {
+                                        RichText::new(tr("Custom path")).weak()
+                                    };
+                                    egui::ComboBox::from_id_salt("ssh-key-picker")
+                                        .width(300.0)
+                                        .selected_text(selected)
+                                        .show_ui(ui, |ui| {
+                                            for k in &f.ssh_keys {
+                                                ui.selectable_value(&mut f.conn.key_path, k.clone(), RichText::new(k).monospace());
+                                            }
+                                        });
+                                }
+                                checked(ui, e("key"), sc("key"), |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut f.conn.key_path)
+                                            .desired_width(300.0)
+                                            .font(egui::TextStyle::Monospace)
+                                            .hint_text(tr("e.g. ~/.ssh/id_ed25519")),
+                                    )
+                                })
                                 .on_hover_text(tr("e.g. ~/.ssh/id_ed25519"));
+                                if f.ssh_keys.len() > 1 {
+                                    ui.label(RichText::new(tr("Pick a detected key above or type any path.")).weak().size(12.0));
+                                } else if let Some(only) = f.ssh_keys.first().cloned() {
+                                    if f.conn.key_path.trim() == only {
+                                        ui.label(RichText::new(tr("Auto-detected from ~/.ssh")).weak().size(12.0));
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(tr("Auto-detected from ~/.ssh")).weak().size(12.0));
+                                            if ui.small_button(tf!("Use {path}", path = only)).clicked() {
+                                                f.conn.key_path = only;
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    ui.label(RichText::new(tr("No private keys found in ~/.ssh; enter a path.")).weak().size(12.0));
+                                }
+                            });
                             ui.end_row();
                             ui.label(tr("Key passphrase"));
                             ui.add(
@@ -2579,6 +2814,10 @@ impl App {
                 }
                 Some("close") => self.nav(ctx, Nav::CloseForm),
                 Some("browse") => self.browse(ctx, browse_row),
+                Some("retry") => {
+                    let name = self.form.as_ref().unwrap().orig.clone();
+                    self.retry(ctx, name);
+                }
                 _ => {}
             }
             if let Some(i) = mcp_test {
@@ -2604,177 +2843,255 @@ impl App {
         let scroll_to = self.hub.scroll_to.take();
         let e = |k: &str| errs.get(k).map(String::as_str);
         let sc = |k: &str| scroll_to == Some(k);
+        let (local_on, hub_enabled) = {
+            let c = self.rt.cfg.read().unwrap();
+            (c.local_agent, c.hub_enabled)
+        };
+        let hs = self.rt.hub_status.lock().unwrap().clone();
+        let ls = self.rt.local_status.lock().unwrap().clone();
+        let mut toggle_local = None;
+        let mut toggle_hub = None;
+        let mut copied = false;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.heading(tr("Hub"));
-            ui.label(tr("The hub runs on the Claude Code server. Get a pairing code there with `ccc-hub token new <name>`."));
-            ui.add_space(6.0);
+            ui.heading(tr("Hub & Local"));
+            ui.add_space(4.0);
             if let Some(n) = self.guide(ui) {
                 let ctx = ui.ctx().clone();
                 self.nav(&ctx, n);
             }
-            section(ui, tr("Quick setup"));
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.hub.pair)
-                        .password(true)
-                        .desired_width(460.0)
-                        .hint_text(tr("paste pairing code (ccc1:…)")),
+
+            // Local agent (standalone, no server needed)
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(tr("Local agent (this computer)")).strong().size(15.5));
+                    let col = if !local_on { GREY } else if ls == "ready" { GREEN } else if ls.starts_with("error") { RED } else { AMBER };
+                    dot(ui, col);
+                    ui.label(RichText::new(i18n::status(&ls)).color(col));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if toggle(ui, local_on).on_hover_text(tr("Allow local agents on this computer to use your configured SSH targets")).clicked() {
+                            toggle_local = Some(!local_on);
+                        }
+                        ui.label(if local_on { tr("On") } else { tr("Off") });
+                    });
+                });
+                ui.label(
+                    RichText::new(tr("Expose your SSH targets to a local agent on this computer (Claude Code, Cursor, etc.) with no dedicated server needed. \"This computer\" connections are only shared with the remote hub."))
+                        .weak(),
                 );
-                let can = !self.busy && !self.hub.pair.trim().is_empty();
-                if ui.add_enabled(can, egui::Button::new(RichText::new(tr("Pair")).strong())).clicked() {
-                    let code = self.hub.pair.trim().to_string();
-                    let ctx = ui.ctx().clone();
-                    self.bg(&ctx, move |rt| {
-                        let r = store::apply_pairing(&code);
-                        let _ = rt.reload();
-                        match r {
-                            Ok(p) => Event::Paired { url: p.url, pinned: p.cert.is_some() },
-                            Err(e) => Event::Msg(format!("{e:#}"), true),
+                if local_on {
+                    let cmd = local_ipc::claude_add_cmd();
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(tr("Register in Claude Code:"));
+                        ui.label(RichText::new(&cmd).code());
+                        if ui.small_button(tr("Copy")).clicked() {
+                            ui.ctx().copy_text(cmd);
+                            copied = true;
                         }
                     });
+                    ui.label(
+                        RichText::new(tf!(
+                            "Other MCP clients: run {exe} with arguments `local mcp` (add `--standalone` for headless single-process use).",
+                            exe = local_ipc::exe_for_cmd()
+                        ))
+                        .weak()
+                        .size(12.0),
+                    );
                 }
             });
-            section(ui, tr("Manual settings"));
-            let h = &mut self.hub;
-            egui::Grid::new("hub").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
-                field_label(ui, tr("Connector name"), true);
-                checked(ui, e("hub-name"), sc("hub-name"), |ui| ui.text_edit_singleline(&mut h.name))
-                    .on_hover_text(tr("How the hub and the agent name this connector"));
-                ui.end_row();
-                field_label(ui, tr("Hub URL"), true);
-                checked(ui, e("url"), sc("url"), |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut h.url).desired_width(400.0).hint_text("wss://your-server.example.com/ccc"))
-                });
-                ui.end_row();
-                field_label(ui, tr("Token"), !h.has_token);
-                checked(ui, e("token"), sc("token"), |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut h.token)
-                            .password(true)
-                            .desired_width(400.0)
-                            .hint_text(if h.has_token { tr("saved (leave empty to keep)") } else { tr("paste token") }),
-                    )
-                });
-                ui.end_row();
-            });
-            ui.add_space(6.0);
-            // proxy, folded unless one is in use (or has a problem)
-            let summary = match h.proxy.mode {
-                ProxyMode::Off => tr("off, direct connection").to_string(),
-                ProxyMode::System => tr("system settings").to_string(),
-                ProxyMode::Manual if h.proxy.url.trim().is_empty() => tr("manual").to_string(),
-                ProxyMode::Manual => h.proxy.url.trim().to_string(),
-            };
-            let open_now = (e("proxy").is_some() || sc("proxy")).then_some(true);
-            egui::CollapsingHeader::new(RichText::new(format!("{}  ({summary})", tr("Proxy"))).strong())
-                .id_salt("proxy")
-                .default_open(h.proxy.mode != ProxyMode::Off)
-                .open(open_now)
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(
-                            tr("Only the connection to the hub uses the proxy; SSH connections to your machines go \
-                             directly from this computer. The proxy sees the hub's address but not your token or \
-                             traffic (TLS goes end to end)."),
-                        )
-                        .weak(),
-                    );
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.radio_value(&mut h.proxy.mode, ProxyMode::Off, tr("Off"));
-                        if ui.radio_value(&mut h.proxy.mode, ProxyMode::System, tr("Use system proxy")).clicked() {
-                            h.sys_proxy = crate::proxy::describe_system();
-                        }
-                        ui.radio_value(&mut h.proxy.mode, ProxyMode::Manual, tr("Manual"));
-                    });
-                    match h.proxy.mode {
-                        ProxyMode::Off => {}
-                        ProxyMode::System => {
-                            ui.horizontal(|ui| {
-                                if h.sys_proxy.is_empty() {
-                                    h.sys_proxy = crate::proxy::describe_system();
-                                }
-                                ui.label(RichText::new(&h.sys_proxy).monospace());
-                                if ui.small_button(tr("Refresh")).clicked() {
-                                    h.sys_proxy = crate::proxy::describe_system();
-                                }
-                            });
-                            ui.label(
-                                RichText::new(if cfg!(windows) {
-                                    tr("From Windows proxy settings (what Clash, v2rayN and browsers use).")
-                                } else {
-                                    tr("From the HTTPS_PROXY / ALL_PROXY environment variables.")
-                                })
-                                .weak(),
-                            );
-                        }
-                        ProxyMode::Manual => {
-                            egui::Grid::new("proxy").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
-                                field_label(ui, tr("Proxy address"), true);
-                                checked(ui, e("proxy"), sc("proxy"), |ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut h.proxy.url)
-                                            .desired_width(320.0)
-                                            .hint_text(tr("http://127.0.0.1:7890 or socks5://host:1080")),
-                                    )
-                                });
-                                ui.end_row();
-                            });
-                        }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(tr("Remote hub (server)")).strong().size(15.5));
+                let hcol = if !hub_enabled || hs == "off" {
+                    GREY
+                } else if hs.starts_with("connected") {
+                    GREEN
+                } else if hs.starts_with("starting") || hs.starts_with("connecting") {
+                    AMBER
+                } else {
+                    RED
+                };
+                dot(ui, hcol);
+                ui.label(RichText::new(i18n::status(&hs)).color(hcol));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle(ui, hub_enabled).on_hover_text(tr("Connect to a remote ccc-hub server")).clicked() {
+                        toggle_hub = Some(!hub_enabled);
                     }
-                    if h.proxy.mode != ProxyMode::Off {
-                        egui::Grid::new("proxy-login").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
-                            field_label(ui, tr("Proxy user"), false);
-                            ui.add(egui::TextEdit::singleline(&mut h.proxy.user).desired_width(200.0).hint_text(tr("only if the proxy needs a login")));
-                            ui.end_row();
-                            if !h.proxy.user.trim().is_empty() {
-                                field_label(ui, tr("Proxy password"), false);
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut h.proxy_pw)
-                                            .password(true)
-                                            .desired_width(200.0)
-                                            .hint_text(if h.has_proxy_pw { tr("saved (leave empty to keep)") } else { tr("not set") }),
-                                    );
-                                    if h.has_proxy_pw {
-                                        ui.checkbox(&mut h.clear_proxy_pw, tr("remove saved"));
-                                    }
-                                });
-                                ui.end_row();
+                    ui.label(if hub_enabled { tr("On") } else { tr("Off") });
+                });
+            });
+            ui.label(tr("The hub runs on the Claude Code server. Get a pairing code there with `ccc-hub token new <name>`."));
+            if !hub_enabled {
+                ui.add_space(4.0);
+                ui.label(RichText::new(tr("Remote hub is off. Your saved hub settings are kept and will reconnect when you turn it back on.")).weak());
+            } else {
+                ui.add_space(4.0);
+                section(ui, tr("Quick setup"));
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hub.pair)
+                            .password(true)
+                            .desired_width(460.0)
+                            .hint_text(tr("paste pairing code (ccc1:…)")),
+                    );
+                    let can = !self.busy && !self.hub.pair.trim().is_empty();
+                    if ui.add_enabled(can, egui::Button::new(RichText::new(tr("Pair")).strong())).clicked() {
+                        let code = self.hub.pair.trim().to_string();
+                        let ctx = ui.ctx().clone();
+                        self.bg(&ctx, move |rt| {
+                            let r = store::apply_pairing(&code);
+                            let _ = rt.reload();
+                            match r {
+                                Ok(p) => Event::Paired { url: p.url, pinned: p.cert.is_some() },
+                                Err(e) => Event::Msg(format!("{e:#}"), true),
                             }
                         });
                     }
                 });
-            let adapters = self.adapters();
-            adapter_section(ui, "hub-adapter", &mut self.hub.iface, &adapters, tr("the connection to the hub (or to the proxy)"));
-            ui.add_space(4.0);
-            ui.label(RichText::new(tr("* required")).color(RED).size(12.0));
-            ui.add_space(6.0);
-            let dirty = self.hub.dirty();
-            ui.horizontal(|ui| {
-                let label = RichText::new(tr("Save and connect")).strong();
-                if ui.add_enabled(!self.busy, egui::Button::new(label)).clicked() {
-                    let ctx = ui.ctx().clone();
-                    self.save_hub(&ctx);
-                }
-                if dirty && ui.button(tr("Undo changes")).clicked() {
-                    self.discard(Page::Hub);
-                }
-            });
-            if self.hub.url.trim().starts_with("ws://") {
+                section(ui, tr("Manual settings"));
+                let h = &mut self.hub;
+                egui::Grid::new("hub").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
+                    field_label(ui, tr("Connector name"), true);
+                    checked(ui, e("hub-name"), sc("hub-name"), |ui| ui.text_edit_singleline(&mut h.name))
+                        .on_hover_text(tr("How the hub and the agent name this connector"));
+                    ui.end_row();
+                    field_label(ui, tr("Hub URL"), true);
+                    checked(ui, e("url"), sc("url"), |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut h.url).desired_width(400.0).hint_text("wss://your-server.example.com/ccc"))
+                    });
+                    ui.end_row();
+                    field_label(ui, tr("Token"), !h.has_token);
+                    checked(ui, e("token"), sc("token"), |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut h.token)
+                                .password(true)
+                                .desired_width(400.0)
+                                .hint_text(if h.has_token { tr("saved (leave empty to keep)") } else { tr("paste token") }),
+                        )
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(6.0);
+                // proxy, folded unless one is in use (or has a problem)
+                let summary = match h.proxy.mode {
+                    ProxyMode::Off => tr("off, direct connection").to_string(),
+                    ProxyMode::System => tr("system settings").to_string(),
+                    ProxyMode::Manual if h.proxy.url.trim().is_empty() => tr("manual").to_string(),
+                    ProxyMode::Manual => h.proxy.url.trim().to_string(),
+                };
+                let open_now = (e("proxy").is_some() || sc("proxy")).then_some(true);
+                egui::CollapsingHeader::new(RichText::new(format!("{}  ({summary})", tr("Proxy"))).strong())
+                    .id_salt("proxy")
+                    .default_open(h.proxy.mode != ProxyMode::Off)
+                    .open(open_now)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                tr("Only the connection to the hub uses the proxy; SSH connections to your machines go \
+                                 directly from this computer. The proxy sees the hub's address but not your token or \
+                                 traffic (TLS goes end to end)."),
+                            )
+                            .weak(),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut h.proxy.mode, ProxyMode::Off, tr("Off"));
+                            if ui.radio_value(&mut h.proxy.mode, ProxyMode::System, tr("Use system proxy")).clicked() {
+                                h.sys_proxy = crate::proxy::describe_system();
+                            }
+                            ui.radio_value(&mut h.proxy.mode, ProxyMode::Manual, tr("Manual"));
+                        });
+                        match h.proxy.mode {
+                            ProxyMode::Off => {}
+                            ProxyMode::System => {
+                                ui.horizontal(|ui| {
+                                    if h.sys_proxy.is_empty() {
+                                        h.sys_proxy = crate::proxy::describe_system();
+                                    }
+                                    ui.label(RichText::new(&h.sys_proxy).monospace());
+                                    if ui.small_button(tr("Refresh")).clicked() {
+                                        h.sys_proxy = crate::proxy::describe_system();
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(if cfg!(windows) {
+                                        tr("From Windows proxy settings (what Clash, v2rayN and browsers use).")
+                                    } else {
+                                        tr("From the HTTPS_PROXY / ALL_PROXY environment variables.")
+                                    })
+                                    .weak(),
+                                );
+                            }
+                            ProxyMode::Manual => {
+                                egui::Grid::new("proxy").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
+                                    field_label(ui, tr("Proxy address"), true);
+                                    checked(ui, e("proxy"), sc("proxy"), |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut h.proxy.url)
+                                                .desired_width(320.0)
+                                                .hint_text(tr("http://127.0.0.1:7890 or socks5://host:1080")),
+                                        )
+                                    });
+                                    ui.end_row();
+                                });
+                            }
+                        }
+                        if h.proxy.mode != ProxyMode::Off {
+                            egui::Grid::new("proxy-login").num_columns(2).spacing([14.0, 9.0]).show(ui, |ui| {
+                                field_label(ui, tr("Proxy user"), false);
+                                ui.add(egui::TextEdit::singleline(&mut h.proxy.user).desired_width(200.0).hint_text(tr("only if the proxy needs a login")));
+                                ui.end_row();
+                                if !h.proxy.user.trim().is_empty() {
+                                    field_label(ui, tr("Proxy password"), false);
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut h.proxy_pw)
+                                                .password(true)
+                                                .desired_width(200.0)
+                                                .hint_text(if h.has_proxy_pw { tr("saved (leave empty to keep)") } else { tr("not set") }),
+                                        );
+                                        if h.has_proxy_pw {
+                                            ui.checkbox(&mut h.clear_proxy_pw, tr("remove saved"));
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                        }
+                    });
+                let adapters = self.adapters();
+                adapter_section(ui, "hub-adapter", &mut self.hub.iface, &adapters, tr("the connection to the hub (or to the proxy)"));
                 ui.add_space(4.0);
-                ui.label(
-                    RichText::new(tr("ws:// is unencrypted: the token and all traffic can be read on the network. Prefer wss://."))
-                        .color(AMBER),
-                );
+                ui.label(RichText::new(tr("* required")).color(RED).size(12.0));
+                ui.add_space(6.0);
+                let dirty = self.hub.dirty();
+                ui.horizontal(|ui| {
+                    let label = RichText::new(tr("Save and connect")).strong();
+                    if ui.add_enabled(!self.busy, egui::Button::new(label)).clicked() {
+                        let ctx = ui.ctx().clone();
+                        self.save_hub(&ctx);
+                    }
+                    if dirty && ui.button(tr("Undo changes")).clicked() {
+                        self.discard(Page::Hub);
+                    }
+                });
+                if self.hub.url.trim().starts_with("ws://") {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(tr("ws:// is unencrypted: the token and all traffic can be read on the network. Prefer wss://."))
+                            .color(AMBER),
+                    );
+                }
+                section(ui, tr("Status"));
+                ui.label(i18n::status(&self.rt.hub_status.lock().unwrap()));
+                let pin = self.rt.cfg.read().unwrap().hub_cert.clone();
+                if !pin.is_empty() {
+                    ui.label(RichText::new(tf!("pinned certificate {pin}", pin = pin)).monospace().weak());
+                }
             }
             self.msg_line(ui);
-            section(ui, tr("Status"));
-            ui.label(i18n::status(&self.rt.hub_status.lock().unwrap()));
-            let pin = self.rt.cfg.read().unwrap().hub_cert.clone();
-            if !pin.is_empty() {
-                ui.label(RichText::new(tf!("pinned certificate {pin}", pin = pin)).monospace().weak());
-            }
             ui.add_space(14.0);
             egui::CollapsingHeader::new(RichText::new(tr("Clear data")).strong()).id_salt("clear").show(ui, |ui| {
                 ui.label(
@@ -2790,6 +3107,101 @@ impl App {
                 }
             });
         });
+        if let Some(on) = toggle_local {
+            let ctx = ui.ctx().clone();
+            self.set_local_agent(&ctx, on);
+        }
+        if let Some(on) = toggle_hub {
+            let ctx = ui.ctx().clone();
+            self.set_hub_enabled(&ctx, on);
+        }
+        if copied {
+            self.msg = (tr("command copied").into(), false);
+        }
+    }
+
+    /// Pop-up warning when an SSH connection fails authentication (automatic
+    /// retry is paused so fail2ban does not lock out the user).
+    fn auth_failures(&mut self, ctx: &egui::Context) {
+        let pending = self.rt.auth_failures.lock().unwrap().clone();
+        let Some(f) = pending.first().cloned() else { return };
+        if f.id > self.seen_auth_failure {
+            self.seen_auth_failure = pending.iter().map(|x| x.id).max().unwrap_or(f.id);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        let mut choice = None;
+        let r = egui::Modal::new(egui::Id::new("auth-failure")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.horizontal(|ui| {
+                dot(ui, RED);
+                ui.label(RichText::new(tr("SSH authentication failed")).strong().size(17.0).color(RED));
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                sentence(
+                    ui,
+                    tr("Could not log in to {machine}."),
+                    &[("machine", RichText::new(&f.machine).strong())],
+                );
+            });
+            ui.add_space(4.0);
+            egui::Frame::new()
+                .fill(RED.gamma_multiply(0.14))
+                .stroke(Stroke::new(1.5_f32, RED))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(tr("Automatic retry has been paused to protect against fail2ban and account lockouts."))
+                            .strong()
+                            .color(RED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(&f.detail).monospace().size(12.5));
+                });
+            ui.add_space(6.0);
+            let hint = match f.auth {
+                Auth::Password => tr("Check the username and password before retrying."),
+                Auth::Key => tr("Check the username, private key file, and key passphrase before retrying."),
+            };
+            ui.label(RichText::new(hint).weak());
+            if pending.len() > 1 {
+                ui.add_space(2.0);
+                ui.label(RichText::new(tf!("{n} more waiting", n = pending.len() - 1)).weak());
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new(tr("Edit connection")).strong()).clicked() {
+                    choice = Some("edit");
+                }
+                if ui.button(tr("Retry once")).clicked() {
+                    choice = Some("retry");
+                }
+                if ui.button(tr("Dismiss")).clicked() {
+                    choice = Some("dismiss");
+                }
+            });
+        });
+        if choice.is_none() && r.should_close() {
+            choice = Some("dismiss");
+        }
+        match choice {
+            Some("edit") => {
+                self.rt.dismiss_auth_failure(f.id);
+                self.nav(ctx, Nav::Open(Some(f.machine)));
+            }
+            Some("retry") => {
+                self.rt.dismiss_auth_failure(f.id);
+                self.retry(ctx, f.machine);
+            }
+            Some(_) => {
+                self.rt.dismiss_auth_failure(f.id);
+            }
+            None => {}
+        }
     }
 
     /// Pop-up for requests waiting on the owner's approval.
@@ -3119,7 +3531,7 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.rt.save_stats();
+        self.tokio.block_on(self.rt.shutdown());
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -3161,6 +3573,7 @@ impl App {
         self.browser_window(ctx);
         self.unsaved_dialog(ctx);
         self.clear_dialog(ctx);
+        self.auth_failures(ctx);
         ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 }
@@ -3706,7 +4119,7 @@ mod tests {
                 ("robot", "online", "linux (ubuntu 22.04)"),
                 ("lab-pc", "error: connect timed out", ""),
             ] {
-                st.insert(n.into(), runtime::MachState { status: s.into(), os: os.into() });
+                st.insert(n.into(), runtime::MachState { status: s.into(), os: os.into(), auth_failed: false });
             }
         }
         rt.log.lock().unwrap().extend(sample_log());

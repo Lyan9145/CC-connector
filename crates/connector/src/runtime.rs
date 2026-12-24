@@ -1,13 +1,13 @@
 //! The running connector: config/secrets state, SSH targets, status probing
 //! and the WebSocket link to the hub.
 
-use crate::exec::{local, ssh::{KeyCallback, SshTarget}};
+use crate::exec::{local, ssh::{self, KeyCallback, SshTarget}};
 use crate::filters::{self, Hit};
 use crate::ops::{self, Ctx, Target};
 use crate::paths::{self, Resolved, Style};
 use crate::redact::Redactor;
 use crate::stats::{Outcome, Stats};
-use crate::store::{self, Access, Config, Connection, FilterAction, FolderAccess, Kind, McpTransport, Perm, Secrets, Tool};
+use crate::store::{self, Access, Auth, Config, Connection, FilterAction, FolderAccess, Kind, McpTransport, Perm, Secrets, Tool};
 use anyhow::{Context, Result};
 use crate::mcp;
 use ccc_proto::{self as proto, Down, JobOp, MachineInfo, McpInfo, McpOp, Op, OpOk, Session, Up};
@@ -24,6 +24,17 @@ use tokio_tungstenite::tungstenite::Message;
 pub struct MachState {
     pub status: String,
     pub os: String,
+    /// True while automatic SSH reconnection is paused due to authentication failure.
+    pub auth_failed: bool,
+}
+
+/// An SSH authentication failure awaiting the owner's attention in the GUI.
+#[derive(Clone, Debug)]
+pub struct AuthFailure {
+    pub id: u64,
+    pub machine: String,
+    pub auth: Auth,
+    pub detail: String,
 }
 
 /// How long the owner has to answer an approval request.
@@ -108,6 +119,7 @@ pub struct FolderGrant {
 
 struct SessionState {
     label: String,
+    local: bool,
     started: Instant,
     last: Instant,
     requests: u64,
@@ -154,12 +166,18 @@ pub struct Runtime {
     targets: RwLock<HashMap<String, Target>>,
     pub status: Mutex<HashMap<String, MachState>>,
     pub hub_status: Mutex<String>,
+    /// local agent IPC status: "off", "ready", or "error: ..."
+    pub local_status: Mutex<String>,
     pub log: Mutex<VecDeque<String>>,
     redactor: RwLock<Redactor>,
     /// bumped when the machine list sent to the hub may have changed
     changed: watch::Sender<u64>,
     /// bumped on config reload (reconnect hub if URL/token changed, re-probe)
     reloaded: watch::Sender<u64>,
+    /// set to true on graceful shutdown to stop local IPC / hub loops
+    shutdown: watch::Sender<bool>,
+    /// flips to true once `local_loop` has exited and removed IPC files
+    local_done: watch::Sender<bool>,
     cfg_mtime: Mutex<Option<SystemTime>>,
     /// true when the user forced the log to be printed to stderr (headless)
     pub echo_log: bool,
@@ -169,6 +187,9 @@ pub struct Runtime {
     pub notify: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     pub approvals: Mutex<Vec<Arc<Approval>>>,
     next_approval: AtomicU64,
+    /// SSH authentication failures waiting for the owner to see (GUI pop-up)
+    pub auth_failures: Mutex<Vec<AuthFailure>>,
+    next_auth_failure: AtomicU64,
     /// (machine, tool, sudo) -> allowed until
     grants: Mutex<HashMap<(String, Tool, bool), Instant>>,
     /// agent tool call id -> (allowed, decided at); later ops of the same
@@ -215,16 +236,21 @@ impl Runtime {
             targets: Default::default(),
             status: Default::default(),
             hub_status: Mutex::new("starting".into()),
+            local_status: Mutex::new("off".into()),
             log: Default::default(),
             redactor: Default::default(),
             changed: watch::channel(0).0,
             reloaded: watch::channel(0).0,
+            shutdown: watch::channel(false).0,
+            local_done: watch::channel(true).0,
             cfg_mtime: Mutex::new(None),
             echo_log,
             interactive: AtomicBool::new(false),
             notify: Mutex::new(None),
             approvals: Default::default(),
             next_approval: AtomicU64::new(1),
+            auth_failures: Default::default(),
+            next_auth_failure: AtomicU64::new(1),
             grants: Default::default(),
             calls: Default::default(),
             stats: Mutex::new(Stats::load()),
@@ -263,6 +289,15 @@ impl Runtime {
     pub fn reload(self: &Arc<Self>) -> Result<()> {
         *self.cfg_mtime.lock().unwrap() = mtime();
         let cfg = store::load()?;
+        self.apply_config(cfg)
+    }
+
+    #[cfg(test)]
+    pub fn load_test_config(self: &Arc<Self>, cfg: Config) {
+        let _ = self.apply_config(cfg);
+    }
+
+    fn apply_config(self: &Arc<Self>, cfg: Config) -> Result<()> {
         let mut secrets = HashMap::new();
         let mut errs = vec![];
         for c in &cfg.connections {
@@ -323,13 +358,17 @@ impl Runtime {
         // targets: keep pooled SSH sessions whose endpoint/secrets are unchanged
         let old = self.targets.read().unwrap().clone();
         let mut targets = HashMap::new();
+        let mut replaced_ssh: HashSet<String> = HashSet::new();
         for c in cfg.connections.iter().filter(|c| c.enabled) {
             let sec = secrets.get(&c.name).cloned().unwrap_or_default();
             let t = match c.kind {
                 Kind::Local => Target::Local,
                 Kind::Ssh => match old.get(&c.name) {
                     Some(Target::Ssh(t)) if t.conn.same_endpoint(c) && t.secrets == sec => Target::Ssh(t.clone()),
-                    _ => Target::Ssh(Arc::new(SshTarget::new(c.clone(), sec, self.tofu_saver()))),
+                    _ => {
+                        replaced_ssh.insert(c.name.clone());
+                        Target::Ssh(Arc::new(SshTarget::new(c.clone(), sec, self.tofu_saver())))
+                    }
                 },
             };
             targets.insert(c.name.clone(), t);
@@ -348,11 +387,22 @@ impl Runtime {
             let mut st = self.status.lock().unwrap();
             st.retain(|k, _| targets.contains_key(k));
             for c in cfg.connections.iter().filter(|c| c.enabled && c.kind == Kind::Local) {
-                st.insert(c.name.clone(), MachState { status: "online".into(), os: local::os_label() });
+                st.insert(c.name.clone(), MachState { status: "online".into(), os: local::os_label(), auth_failed: false });
             }
             for c in cfg.connections.iter().filter(|c| c.enabled && c.kind == Kind::Ssh) {
-                st.entry(c.name.clone()).or_insert(MachState { status: "connecting".into(), os: String::new() });
+                if replaced_ssh.contains(&c.name) {
+                    st.insert(c.name.clone(), MachState { status: "connecting".into(), os: String::new(), auth_failed: false });
+                } else {
+                    st.entry(c.name.clone()).or_insert(MachState { status: "connecting".into(), os: String::new(), auth_failed: false });
+                }
             }
+        }
+        if !replaced_ssh.is_empty() {
+            let mut af = self.auth_failures.lock().unwrap();
+            af.retain(|f| targets.contains_key(&f.machine) && !replaced_ssh.contains(&f.machine));
+        } else {
+            let mut af = self.auth_failures.lock().unwrap();
+            af.retain(|f| targets.contains_key(&f.machine));
         }
         let (fl, ferrs) = filters::build(&cfg.security);
         for e in &ferrs {
@@ -409,6 +459,16 @@ impl Runtime {
     }
 
     pub fn machines(&self) -> Vec<MachineInfo> {
+        self.machines_filtered(true)
+    }
+
+    /// Machines exposed to local agents on this PC (SSH targets only;
+    /// "This computer" is reserved for the remote hub).
+    pub fn local_machines(&self) -> Vec<MachineInfo> {
+        self.machines_filtered(false)
+    }
+
+    fn machines_filtered(&self, include_local: bool) -> Vec<MachineInfo> {
         let cfg = self.cfg.read().unwrap();
         if cfg.paused {
             return vec![];
@@ -418,7 +478,7 @@ impl Runtime {
         let clients = self.mcp.lock().unwrap();
         cfg.connections
             .iter()
-            .filter(|c| c.enabled)
+            .filter(|c| c.enabled && (include_local || c.kind != Kind::Local))
             .map(|c| {
                 let mcp = if c.kind != Kind::Local {
                     vec![]
@@ -560,8 +620,9 @@ impl Runtime {
     fn set_status(&self, name: &str, status: String, os: Option<String>) {
         let mut st = self.status.lock().unwrap();
         let e = st.entry(name.to_string()).or_default();
-        let changed = e.status != status || os.as_ref().is_some_and(|o| *o != e.os);
+        let changed = e.status != status || e.auth_failed || os.as_ref().is_some_and(|o| *o != e.os);
         e.status = status;
+        e.auth_failed = false;
         if let Some(o) = os {
             e.os = o;
         }
@@ -571,6 +632,68 @@ impl Runtime {
         }
     }
 
+    /// Record an SSH authentication failure, mark the connection as paused for
+    /// automatic retries, and queue a GUI pop-up alert (once per failure).
+    pub fn record_auth_failure(&self, name: &str, detail: &str) {
+        let red = self.redactor.read().unwrap().text(detail);
+        let status = format!("auth failed: {red}");
+        let already = {
+            let mut st = self.status.lock().unwrap();
+            let e = st.entry(name.to_string()).or_default();
+            let prev = e.auth_failed;
+            let changed = e.status != status || !e.auth_failed;
+            e.status = status;
+            e.auth_failed = true;
+            drop(st);
+            if changed {
+                self.changed.send_modify(|v| *v += 1);
+            }
+            prev
+        };
+        if !already {
+            self.push_log(format!("{name}: authentication failed (automatic retry paused to avoid fail2ban): {red}"));
+            let auth = self.cfg.read().unwrap().get(name).map(|c| c.auth).unwrap_or(Auth::Password);
+            let id = self.next_auth_failure.fetch_add(1, Ordering::Relaxed);
+            let mut af = self.auth_failures.lock().unwrap();
+            af.retain(|f| f.machine != name);
+            af.push(AuthFailure { id, machine: name.to_string(), auth, detail: red });
+            drop(af);
+            self.notify();
+        }
+    }
+
+    /// Dismiss a queued authentication failure pop-up (automatic retry stays
+    /// paused until the owner updates credentials or manually retries).
+    pub fn dismiss_auth_failure(&self, id: u64) {
+        self.auth_failures.lock().unwrap().retain(|f| f.id != id);
+    }
+
+    /// Clear authentication failure state for `name` so the next attempt can
+    /// try connecting again (called on explicit manual retry or saving `name`).
+    pub fn reset_auth_failure(&self, name: &str) {
+        if let Some(Target::Ssh(t)) = self.target(name) {
+            t.clear_auth_failed();
+        }
+        {
+            let mut st = self.status.lock().unwrap();
+            if let Some(e) = st.get_mut(name) {
+                if e.auth_failed {
+                    e.auth_failed = false;
+                    if e.status.starts_with("auth failed") {
+                        e.status = "connecting".into();
+                    }
+                }
+            }
+        }
+        self.auth_failures.lock().unwrap().retain(|f| f.machine != name);
+    }
+
+    /// True if `name` is currently paused due to an authentication failure.
+    pub fn is_auth_failed(&self, name: &str) -> bool {
+        self.status.lock().unwrap().get(name).is_some_and(|s| s.auth_failed)
+            || matches!(self.target(name), Some(Target::Ssh(t)) if t.is_auth_failed())
+    }
+
     pub fn target(&self, name: &str) -> Option<Target> {
         self.targets.read().unwrap().get(name).cloned()
     }
@@ -578,32 +701,47 @@ impl Runtime {
     /// Probe one SSH target, updating status. Returns status text.
     pub async fn probe(&self, name: &str) -> String {
         let Some(Target::Ssh(t)) = self.target(name) else { return "online".into() };
+        if let Some(msg) = t.auth_failure() {
+            self.record_auth_failure(name, &msg);
+            let red = self.redactor.read().unwrap().text(&msg);
+            return format!("auth failed: {red}");
+        }
         let red = self.redactor.read().unwrap().clone();
         match t.probe().await {
             Ok(os) => {
+                self.auth_failures.lock().unwrap().retain(|f| f.machine != name);
                 self.set_status(name, "online".into(), Some(os.clone()));
                 format!("online, {os}")
             }
             Err(e) => {
-                let s = format!("error: {}", red.text(&format!("{e:#}")));
-                self.set_status(name, s.clone(), None);
-                s
+                if ssh::is_auth_error(&e) {
+                    let detail = format!("{e:#}");
+                    self.record_auth_failure(name, &detail);
+                    format!("auth failed: {}", red.text(&detail))
+                } else {
+                    let s = format!("error: {}", red.text(&format!("{e:#}")));
+                    self.set_status(name, s.clone(), None);
+                    s
+                }
             }
         }
     }
 
-    pub fn start(self: &Arc<Self>) {
-        // MCP servers: start now, and follow config changes
-        let me = self.clone();
-        tokio::spawn(async move {
-            let mut rx = me.reloaded.subscribe();
-            loop {
-                me.sync_mcp();
-                if rx.changed().await.is_err() {
-                    break;
+    /// Background loops shared by normal and `--standalone` runs.
+    fn start_common(self: &Arc<Self>, run_mcp: bool) {
+        if run_mcp {
+            // MCP servers: start now, and follow config changes
+            let me = self.clone();
+            tokio::spawn(async move {
+                let mut rx = me.reloaded.subscribe();
+                loop {
+                    me.sync_mcp();
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
                 }
-            }
-        });
+            });
+        }
         // config file watcher (CLI edits while GUI/headless runs)
         let me = self.clone();
         tokio::spawn(async move {
@@ -633,6 +771,9 @@ impl Runtime {
                     .collect();
                 for n in names {
                     let Some(Target::Ssh(t)) = me.target(&n) else { continue };
+                    if t.is_auth_failed() {
+                        continue;
+                    }
                     let online = me.status.lock().unwrap().get(&n).is_some_and(|s| s.status == "online");
                     if online && t.is_connected().await {
                         continue;
@@ -667,23 +808,166 @@ impl Runtime {
                 let _ = tokio::task::spawn_blocking(move || me2.save_stats()).await;
             }
         });
+    }
+
+    pub fn start(self: &Arc<Self>) {
+        self.start_common(true);
         // hub link
         let me = self.clone();
         tokio::spawn(async move { me.link_loop().await });
+        // local IPC server (when `local_agent` is enabled)
+        self.local_done.send_replace(false);
+        let me = self.clone();
+        tokio::spawn(async move { me.local_loop().await });
+    }
+
+    /// Start background tasks for `--standalone` headless MCP use (no remote
+    /// hub link, no local IPC listener, and no client-side MCP servers).
+    pub fn start_standalone(self: &Arc<Self>) {
+        self.start_common(false);
+    }
+
+    /// Probe any enabled SSH targets still in "connecting" state, bounded by
+    /// `timeout` (used by `--standalone` so the first `machines` call reports
+    /// real status and OS).
+    pub async fn probe_pending_ssh(self: &Arc<Self>, timeout: Duration) {
+        let pending: Vec<String> = {
+            let st = self.status.lock().unwrap();
+            self.targets
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|(n, t)| matches!(t, Target::Ssh(_)) && st.get(*n).is_none_or(|s| s.status == "connecting"))
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for name in pending {
+            let me = self.clone();
+            set.spawn(async move {
+                let _ = me.probe(&name).await;
+            });
+        }
+        let _ = tokio::time::timeout(timeout, async move {
+            while set.join_next().await.is_some() {}
+        })
+        .await;
+    }
+
+    /// Stop background servers (cleaning up local IPC socket/token) and save stats.
+    pub async fn shutdown(&self) {
+        self.shutdown.send_replace(true);
+        let mut done = self.local_done.subscribe();
+        let _ = tokio::time::timeout(Duration::from_secs(2), done.wait_for(|v| *v)).await;
+        self.save_stats();
+    }
+
+    async fn local_loop(self: Arc<Self>) {
+        let mut reload_rx = self.reloaded.subscribe();
+        let mut shutdown_rx = self.shutdown.subscribe();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            if !self.cfg.read().unwrap().local_agent {
+                *self.local_status.lock().unwrap() = "off".into();
+                self.notify();
+                tokio::select! {
+                    res = reload_rx.changed() => if res.is_err() { break },
+                    res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { break },
+                }
+                continue;
+            }
+            match crate::local_ipc::LocalServer::bind().await {
+                Ok(server) => {
+                    *self.local_status.lock().unwrap() = "ready".into();
+                    self.push_log("local: ready for local agents".into());
+                    self.notify();
+                    let (stop_tx, stop_rx) = watch::channel(false);
+                    let mut task = tokio::spawn(server.serve(self.clone(), stop_rx));
+                    let mut disabled = false;
+                    loop {
+                        tokio::select! {
+                            _ = &mut task => break,
+                            res = reload_rx.changed() => {
+                                if res.is_err() {
+                                    let _ = stop_tx.send(true);
+                                    let _ = task.await;
+                                    break;
+                                }
+                                if !self.cfg.read().unwrap().local_agent {
+                                    let _ = stop_tx.send(true);
+                                    let _ = task.await;
+                                    disabled = true;
+                                    break;
+                                }
+                            }
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    let _ = stop_tx.send(true);
+                                    let _ = task.await;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if disabled {
+                        self.revoke_local_sessions();
+                        self.push_log("local: stopped".into());
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("error: {e:#}");
+                    let prev = std::mem::replace(&mut *self.local_status.lock().unwrap(), msg.clone());
+                    if prev != msg {
+                        self.push_log(format!("local: {e:#}"));
+                    }
+                    self.notify();
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        res = reload_rx.changed() => if res.is_err() { break },
+                        res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { break },
+                    }
+                }
+            }
+        }
+        *self.local_status.lock().unwrap() = "off".into();
+        self.local_done.send_replace(true);
     }
 
     async fn link_loop(self: Arc<Self>) {
         let mut reload_rx = self.reloaded.subscribe();
+        let mut shutdown_rx = self.shutdown.subscribe();
         let mut backoff = 1u64;
         loop {
-            let url = self.cfg.read().unwrap().hub_url.clone();
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let (url, hub_enabled, local_agent) = {
+                let c = self.cfg.read().unwrap();
+                (c.hub_url.clone(), c.hub_enabled, c.local_agent)
+            };
             let token = self.hub_token.read().unwrap().clone();
+            if !hub_enabled || (url.is_empty() && local_agent) {
+                *self.hub_status.lock().unwrap() = "off".into();
+                self.notify();
+                tokio::select! {
+                    res = reload_rx.changed() => if res.is_err() { break },
+                    res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { break },
+                    _ = self.kick.notified() => {}
+                }
+                backoff = 1;
+                continue;
+            }
             let res = if url.is_empty() {
                 Err(anyhow::anyhow!("no hub URL configured"))
             } else if token.is_none() {
                 Err(anyhow::anyhow!("no hub token configured"))
             } else {
-                self.session(&url, token.as_deref().unwrap(), &mut reload_rx).await
+                self.session(&url, token.as_deref().unwrap(), &mut reload_rx, &mut shutdown_rx).await
             };
             match res {
                 Ok(()) => backoff = 1,
@@ -693,11 +977,24 @@ impl Runtime {
                     if !prev.ends_with(&msg) {
                         self.push_log(format!("hub: {msg}"));
                     }
+                    self.notify();
                 }
+            }
+            if url.is_empty() || token.is_none() {
+                tokio::select! {
+                    res = reload_rx.changed() => if res.is_err() { break },
+                    res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { break },
+                    _ = self.kick.notified() => {
+                        backoff = 1;
+                        *self.hub_status.lock().unwrap() = "connecting".into();
+                    }
+                }
+                continue;
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(backoff)) => backoff = (backoff * 2).min(30),
-                _ = reload_rx.changed() => {}
+                res = reload_rx.changed() => if res.is_err() { break },
+                res = shutdown_rx.changed() => if res.is_err() || *shutdown_rx.borrow() { break },
                 _ = self.kick.notified() => {
                     backoff = 1;
                     *self.hub_status.lock().unwrap() = "connecting".into();
@@ -708,7 +1005,13 @@ impl Runtime {
 
     /// One connected session with the hub. Returns Ok on clean
     /// reconnect-worthy events (config change), Err on failures.
-    async fn session(self: &Arc<Self>, url: &str, token: &str, reload_rx: &mut watch::Receiver<u64>) -> Result<()> {
+    async fn session(
+        self: &Arc<Self>,
+        url: &str,
+        token: &str,
+        reload_rx: &mut watch::Receiver<u64>,
+        shutdown_rx: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
         let mut req = url.into_client_request().context("invalid hub URL")?;
         req.headers_mut().insert("authorization", format!("Bearer {token}").parse()?);
         let pin = self.cfg.read().unwrap().hub_cert.clone();
@@ -799,16 +1102,25 @@ impl Runtime {
                     sink.send(Message::Binary(proto::encode(&Up::Machines(self.machines())).into())).await?;
                 }
                 Ok(()) = reload_rx.changed() => {
-                    let url_now = self.cfg.read().unwrap().hub_url.clone();
-                    let tok_now = self.hub_token.read().unwrap().clone();
-                    let pin_now = self.cfg.read().unwrap().hub_cert.clone();
-                    let proxy_now = {
+                    let (url_now, enabled_now, pin_now, proxy_now) = {
                         let c = self.cfg.read().unwrap();
-                        (c.proxy.clone(), self.proxy_pw.read().unwrap().clone(), c.hub_iface.clone())
+                        (c.hub_url.clone(), c.hub_enabled, c.hub_cert.clone(), (c.proxy.clone(), self.proxy_pw.read().unwrap().clone(), c.hub_iface.clone()))
                     };
+                    if !enabled_now {
+                        let _ = sink.close().await;
+                        self.push_log("hub: disabled, disconnecting".into());
+                        return Ok(());
+                    }
+                    let tok_now = self.hub_token.read().unwrap().clone();
                     if url_now != start_url || tok_now.as_deref() != Some(start_token.as_str()) || pin_now != start_pin || proxy_now != start_proxy {
                         let _ = sink.close().await;
                         self.push_log("hub: settings changed, reconnecting".into());
+                        return Ok(());
+                    }
+                }
+                res = shutdown_rx.changed() => {
+                    if res.is_err() || *shutdown_rx.borrow() {
+                        let _ = sink.close().await;
                         return Ok(());
                     }
                 }
@@ -869,8 +1181,8 @@ impl Runtime {
                 cap(old, 1500),
                 cap(new, 1500)
             ),
-            Op::List { path } => format!("download {path} to the server"),
-            Op::ReadChunk { path, .. } => format!("download {path} to the server"),
+            Op::List { path } => format!("download {path}"),
+            Op::ReadChunk { path, .. } => format!("download {path}"),
             Op::Mkdir { path } => format!("upload into {path}"),
             Op::WriteChunk { path, data, offset, .. } => {
                 let mut d = format!("write {path} ({} bytes{})", data.len(), if *offset > 0 { ", continued" } else { "" });
@@ -1324,6 +1636,7 @@ impl Runtime {
         all.retain(|_, x| now.duration_since(x.last) < SESSION_IDLE);
         let st = all.entry(s.id).or_insert_with(|| SessionState {
             label: s.label.clone(),
+            local: false,
             started: now,
             last: now,
             requests: 0,
@@ -1343,6 +1656,12 @@ impl Runtime {
                 self.push_log(format!("session ended, its access was dropped: {}", s.label));
             }
         }
+        self.notify();
+    }
+
+    /// Drop all local agent sessions (when local agent access is switched off).
+    pub fn revoke_local_sessions(&self) {
+        self.sessions.lock().unwrap().retain(|_, s| !s.local);
         self.notify();
     }
 
@@ -1438,12 +1757,20 @@ impl Runtime {
     }
 
     pub async fn handle(&self, machine: &str, op: Op, tool: Tool, call: u64, session: &Session) -> ccc_proto::OpResult {
+        self.handle_source(machine, op, tool, call, session, false).await
+    }
+
+    pub async fn handle_local(&self, machine: &str, op: Op, tool: Tool, call: u64, session: &Session) -> ccc_proto::OpResult {
+        self.handle_source(machine, op, tool, call, session, true).await
+    }
+
+    async fn handle_source(&self, machine: &str, op: Op, tool: Tool, call: u64, session: &Session, local: bool) -> ccc_proto::OpResult {
         let up = match &op {
             Op::WriteChunk { data, .. } => data.len() as u64,
             _ => 0,
         };
         let started = Instant::now();
-        let (res, ran) = self.handle_inner(machine, op, tool, call, session).await;
+        let (res, ran) = self.handle_inner(machine, op, tool, call, session, local).await;
         let outcome = match (&res, ran) {
             // a command that exits non-zero or times out counts as failed
             (Ok(ccc_proto::OpOk::Exec { code, timed_out, .. }), _) if *timed_out || *code != Some(0) => Outcome::Failed,
@@ -1465,7 +1792,7 @@ impl Runtime {
 
     /// Returns the result and whether the op actually ran (false = refused
     /// by permissions, pause or an unknown machine).
-    async fn handle_inner(&self, machine: &str, op: Op, tool: Tool, call: u64, session: &Session) -> (ccc_proto::OpResult, bool) {
+    async fn handle_inner(&self, machine: &str, op: Op, tool: Tool, call: u64, session: &Session, local: bool) -> (ccc_proto::OpResult, bool) {
         if let Some(s) = Self::summarize(&op) {
             self.push_log(format!("{machine}: {s}"));
         }
@@ -1479,7 +1806,12 @@ impl Runtime {
         let (Some(conn), Some(target)) = (conn, self.target(machine)) else {
             return (Err(format!("machine '{machine}' is not available")), false);
         };
+        if local && (conn.kind == Kind::Local || matches!(target, Target::Local)) {
+            self.push_log(format!("{machine}: refused (local agent cannot access \"This computer\")"));
+            return (Err(format!("machine '{machine}' is not available")), false);
+        }
         self.session_mut(session, |s| {
+            s.local |= local;
             s.last = Instant::now();
             s.requests += 1;
         });
@@ -1501,9 +1833,11 @@ impl Runtime {
         if let Err(e) = &res {
             self.push_log(format!("{machine}: error: {}", self.redactor.read().unwrap().text(e)));
         }
-        // refresh status if an SSH op failed due to connectivity
+        // refresh status if an SSH op failed due to connectivity or auth
         if let (Err(_), Target::Ssh(t)) = (&res, &target) {
-            if !t.is_connected().await {
+            if let Some(msg) = t.auth_failure() {
+                self.record_auth_failure(machine, &msg);
+            } else if !t.is_connected().await {
                 self.set_status(machine, "error: connection lost".into(), None);
             }
         } else if res.is_ok() && matches!(target, Target::Ssh(_)) {
@@ -1541,7 +1875,15 @@ impl Runtime {
             anyhow::bail!("save the connection and make sure it is online to browse its folders");
         };
         let script = paths::remote_list_script(path);
-        let o = t.run(crate::exec::Run { script: &script, stdin: None, timeout: Duration::from_secs(20), display: false }).await?;
+        let o = match t.run(crate::exec::Run { script: &script, stdin: None, timeout: Duration::from_secs(20), display: false }).await {
+            Ok(o) => o,
+            Err(e) => {
+                if ssh::is_auth_error(&e) {
+                    self.record_auth_failure(name, &format!("{e:#}"));
+                }
+                return Err(e);
+            }
+        };
         if o.code != Some(0) {
             anyhow::bail!("cannot open {path}");
         }
@@ -1554,13 +1896,72 @@ impl Runtime {
         Ok((home, abs, dirs))
     }
 
-    /// Retry a connection now (GUI: click on a failed dot).
+    /// Retry a connection now (GUI: click on a failed dot or "Retry once").
+    /// Clears any paused authentication-failure state so exactly one new
+    /// attempt is made.
     pub async fn retry(&self, name: &str) -> String {
+        self.reset_auth_failure(name);
         self.set_status(name, "connecting".into(), None);
         self.push_log(format!("{name}: retrying connection"));
         let r = self.probe(name).await;
         self.push_log(format!("{name}: {r}"));
         r
+    }
+
+    /// Test a connection through the running runtime (GUI "Save and test").
+    /// Reuses the pooled `SshTarget` when enabled so background probing and
+    /// testing never make two concurrent authentication attempts.
+    pub async fn test_connection(&self, name: &str) -> Result<String> {
+        let Some(Target::Ssh(t)) = self.target(name) else {
+            let res = test_connection(name).await;
+            if let Err(e) = &res {
+                if ssh::is_auth_error(e) {
+                    self.record_auth_failure(name, &format!("{e:#}"));
+                }
+            }
+            return res;
+        };
+        let had_host_key = !t.conn.host_key.is_empty();
+        let os = match t.probe().await {
+            Ok(os) => {
+                self.auth_failures.lock().unwrap().retain(|f| f.machine != name);
+                self.set_status(name, "online".into(), Some(os.clone()));
+                os
+            }
+            Err(e) => {
+                if ssh::is_auth_error(&e) {
+                    self.record_auth_failure(name, &format!("{e:#}"));
+                } else {
+                    let red = self.redactor.read().unwrap().text(&format!("{e:#}"));
+                    self.set_status(name, format!("error: {red}"), None);
+                }
+                return Err(e);
+            }
+        };
+        let mut s = format!("ok: {os}");
+        if t.conn.perms.sudo != Access::Deny {
+            let sudo = t
+                .run(crate::exec::Run {
+                    script: "sudo -k -S -p '' true 2>&1 && echo SUDO_OK",
+                    stdin: t.secrets.password.as_ref().map(|p| format!("{p}\n").into_bytes()),
+                    timeout: Duration::from_secs(15),
+                    display: true,
+                })
+                .await?;
+            let out = String::from_utf8_lossy(&sudo.stdout);
+            s.push_str(if out.contains("SUDO_OK") {
+                "; sudo works"
+            } else {
+                "; sudo FAILED (wrong/missing password or user not in sudoers)"
+            });
+        }
+        let cur_key = self.cfg.read().unwrap().get(name).map(|c| c.host_key.clone()).unwrap_or_default();
+        if !had_host_key && !cur_key.is_empty() {
+            s.push_str(&format!("\nnew host key trusted: {cur_key}"));
+        } else if !cur_key.is_empty() {
+            s.push_str(&format!("\nhost key: {cur_key}"));
+        }
+        Ok(s)
     }
 
     /// Reconnect to the hub now instead of waiting for the retry backoff.
@@ -1982,5 +2383,48 @@ mod tests {
         assert_eq!(rt.running().len(), 1); // still fading out
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ssh_auth_failure_stops_retry_and_alerts_once() {
+        let (_dir, rt) = setup("authfail");
+        let ssh_conn = Connection {
+            name: "srv".into(),
+            kind: Kind::Ssh,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "ubuntu".into(),
+            auth: Auth::Password,
+            ..Default::default()
+        };
+        let cfg = Config { connections: vec![ssh_conn.clone()], ..Default::default() };
+        rt.load_test_config(cfg.clone());
+
+        // First probe fails due to missing password -> AuthError
+        let res1 = rt.probe("srv").await;
+        assert!(res1.starts_with("auth failed:"), "{res1}");
+        assert!(rt.is_auth_failed("srv"));
+        assert_eq!(rt.auth_failures.lock().unwrap().len(), 1);
+        let first_id = rt.auth_failures.lock().unwrap()[0].id;
+
+        // Second probe does not duplicate the queued pop-up
+        let res2 = rt.probe("srv").await;
+        assert!(res2.starts_with("auth failed:"), "{res2}");
+        assert_eq!(rt.auth_failures.lock().unwrap().len(), 1);
+        assert_eq!(rt.auth_failures.lock().unwrap()[0].id, first_id);
+
+        // Unrelated config reload preserves auth_failed on `srv`
+        let mut cfg_other = cfg.clone();
+        cfg_other.connections.push(Connection { name: "pc".into(), kind: Kind::Local, ..Default::default() });
+        rt.load_test_config(cfg_other);
+        assert!(rt.is_auth_failed("srv"));
+        assert_eq!(rt.auth_failures.lock().unwrap().len(), 1);
+
+        // Changing `srv`'s endpoint/user creates a new SshTarget and clears auth_failed
+        let mut cfg_fixed = cfg;
+        cfg_fixed.connections[0].user = "admin".into();
+        rt.load_test_config(cfg_fixed);
+        assert!(!rt.is_auth_failed("srv"));
+        assert!(rt.auth_failures.lock().unwrap().is_empty());
     }
 }

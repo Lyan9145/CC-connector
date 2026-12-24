@@ -13,6 +13,7 @@ gui = ["dep:eframe", "dep:sys-locale", "dep:ab_glyph"]
 
 [dependencies]
 ccc-proto = { path = "../proto" }
+ccc-mcp = { path = "../mcp" }
 anyhow.workspace = true
 serde.workspace = true
 tokio.workspace = true

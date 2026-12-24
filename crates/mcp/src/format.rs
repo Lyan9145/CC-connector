@@ -112,7 +112,7 @@ pub fn truncate(s: &str) -> (String, bool) {
     (out.trim_end_matches('\n').to_string(), true)
 }
 
-/// Save full output to a server-side file the agent can Read/Grep locally.
+/// Save full output to a local temp file the agent can Read/Grep.
 pub fn save_full(machine: &str, s: &str) -> Option<PathBuf> {
     let dir = std::env::temp_dir().join("ccc-out");
     std::fs::create_dir_all(&dir).ok()?;

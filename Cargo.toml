@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/hub", "crates/connector"]
+members = ["crates/proto", "crates/mcp", "crates/hub", "crates/connector"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 
 [workspace.dependencies]

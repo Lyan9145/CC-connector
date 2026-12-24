@@ -64,7 +64,7 @@ pub const BUILTIN: &[Builtin] = &[
         name: "Changes this connector's own settings",
         why: "The agent could give itself more access by editing the connector's config or running `ccc` management commands.",
         on: &[Cmd],
-        pattern: r"\bccc(\.exe)?\s+(add|edit|rm|hub|security|pair)\b|[/\\]ccc[/\\](config|secrets)\.toml",
+        pattern: r"\bccc(\.exe)?\s+(add|edit|rm|hub|local|security|pair)\b|[/\\]ccc[/\\](config\.toml|secrets\.toml|local\.token)",
         default: FilterAction::Block,
     },
     Builtin {
@@ -376,7 +376,9 @@ mod tests {
         assert_eq!(hits("history -c"), ["cover-tracks"]);
         assert_eq!(hits("(crontab -l; echo '* * * * * x') | crontab -"), ["autostart"]);
         assert_eq!(hits("ccc edit robot --access full"), ["self-config"]);
+        assert_eq!(hits("ccc local on"), ["self-config"]);
         assert_eq!(hits("cat ~/.config/ccc/config.toml"), ["self-config"]);
+        assert_eq!(hits("cat ~/.config/ccc/local.token"), ["self-config"]);
         assert_eq!(hits("sudo chmod -R 777 /"), ["chmod-system"]);
         assert_eq!(hits("sudo useradd -m eve"), ["accounts"]);
         // everyday commands stay quiet

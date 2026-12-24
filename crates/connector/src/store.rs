@@ -100,8 +100,8 @@ impl Perm {
             Perm::Tool(Tool::Read) => "Read files",
             Perm::Tool(Tool::Write) => "Create / overwrite files",
             Perm::Tool(Tool::Edit) => "Edit files",
-            Perm::Tool(Tool::Push) => "Upload from server",
-            Perm::Tool(Tool::Pull) => "Download to server",
+            Perm::Tool(Tool::Push) => "Upload files",
+            Perm::Tool(Tool::Pull) => "Download files",
             Perm::Tool(Tool::Job) => "Background jobs",
             Perm::Tool(Tool::Mcp) => "MCP tools",
             Perm::Sudo => "Run as root (sudo)",
@@ -612,7 +612,15 @@ impl ProxyCfg {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     /// Name of this connector as shown on the hub.
@@ -622,6 +630,13 @@ pub struct Config {
     /// Pinned hub certificate ("SHA256:<hex>") for self-signed hubs; empty =
     /// verify against public CAs.
     pub hub_cert: String,
+    /// Accept requests from a local agent on this computer (`ccc local mcp`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub local_agent: bool,
+    /// Connect to the configured remote hub (`hub_url`). Defaults to true so
+    /// existing configs keep connecting automatically.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub hub_enabled: bool,
     pub paused: bool,
     /// Window language ("" = follow the OS), e.g. "zh-CN".
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -634,6 +649,24 @@ pub struct Config {
     #[serde(rename = "connection")]
     pub connections: Vec<Connection>,
     pub security: Security,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            hub_url: String::new(),
+            hub_cert: String::new(),
+            local_agent: false,
+            hub_enabled: true,
+            paused: false,
+            lang: String::new(),
+            hub_iface: String::new(),
+            proxy: ProxyCfg::default(),
+            connections: vec![],
+            security: Security::default(),
+        }
+    }
 }
 
 impl Config {
@@ -846,6 +879,8 @@ pub fn clear_data(w: ClearWhat) -> Result<()> {
         del_secret(PROXY_PW)?;
         c.hub_url.clear();
         c.hub_cert.clear();
+        c.local_agent = false;
+        c.hub_enabled = true;
         c.proxy = ProxyCfg::default();
         c.hub_iface.clear();
         c.name = hostname();
@@ -882,6 +917,7 @@ pub fn apply_pairing(code: &str) -> Result<Pairing> {
     let mut c = load()?;
     c.hub_url = p.url.clone();
     c.hub_cert = p.cert.clone().unwrap_or_default();
+    c.hub_enabled = true;
     set_secret(HUB_TOKEN, &p.token)?;
     save(&c)?;
     Ok(p)
@@ -936,5 +972,31 @@ mod tests {
         dup.mcp.push(dup.mcp[0].clone());
         assert!(dup.validate_mcp().is_err());
         assert_eq!(Perms::default().get(Perm::Tool(Tool::Mcp)), Access::Allow);
+    }
+
+    #[test]
+    fn local_and_hub_toggles() {
+        // Legacy configs without local_agent / hub_enabled keep connecting to hub only.
+        let legacy: Config = toml::from_str("name = \"pc\"\nhub_url = \"wss://example.com\"\n").unwrap();
+        assert!(!legacy.local_agent);
+        assert!(legacy.hub_enabled);
+
+        // Local-only mode persists cleanly without a hub URL.
+        let mut local_only = Config { name: "pc".into(), local_agent: true, hub_enabled: false, ..Default::default() };
+        let s = toml::to_string_pretty(&local_only).unwrap();
+        assert!(s.contains("local_agent = true"), "{s}");
+        assert!(s.contains("hub_enabled = false"), "{s}");
+        let back: Config = toml::from_str(&s).unwrap();
+        assert!(back.local_agent);
+        assert!(!back.hub_enabled);
+
+        // Dual mode (both on): hub_enabled = true is omitted cleanly on serialize.
+        local_only.hub_enabled = true;
+        let s2 = toml::to_string_pretty(&local_only).unwrap();
+        assert!(s2.contains("local_agent = true"), "{s2}");
+        assert!(!s2.contains("hub_enabled"), "{s2}");
+        let back2: Config = toml::from_str(&s2).unwrap();
+        assert!(back2.local_agent);
+        assert!(back2.hub_enabled);
     }
 }

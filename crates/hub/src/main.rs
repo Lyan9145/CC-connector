@@ -1,5 +1,4 @@
 mod config;
-mod format;
 mod mcp;
 mod server;
 mod tokens;

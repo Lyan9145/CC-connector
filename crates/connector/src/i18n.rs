@@ -116,7 +116,7 @@ macro_rules! tf {
 pub(crate) use tf;
 
 /// Status words the runtime reports; translated at the front of a status.
-pub const STATUS_WORDS: [&str; 8] = ["online", "connecting", "connected", "disconnected", "starting", "disabled", "paused", "error"];
+pub const STATUS_WORDS: [&str; 11] = ["online", "connecting", "connected", "disconnected", "starting", "disabled", "paused", "auth failed", "error", "ready", "off"];
 
 /// A runtime status like "online" or "error: connection lost": the leading
 /// word translated, details (from the system) kept as they are.

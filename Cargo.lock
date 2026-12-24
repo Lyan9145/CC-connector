@@ -865,11 +865,12 @@ dependencies = [
 
 [[package]]
 name = "ccc"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
  "base64 0.22.1",
+ "ccc-mcp",
  "ccc-proto",
  "chrono",
  "clap",
@@ -901,10 +902,11 @@ dependencies = [
 
 [[package]]
 name = "ccc-hub"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "ccc-mcp",
  "ccc-proto",
  "chrono",
  "clap",
@@ -926,8 +928,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ccc-mcp"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "ccc-proto",
+ "chrono",
+ "dirs",
+ "rand 0.8.8",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "ccc-proto"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "rmp-serde",
